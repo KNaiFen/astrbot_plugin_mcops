@@ -1,4 +1,13 @@
-# 0.24.1 发布说明
+# 0.25.0 发布说明
+
+0.25.0 继续使用 `mcai-9`，最低要求 AstrBot **v4.30.0**。请按[升级步骤](operations.md#升级步骤)配套更新 A、B；托管服如需完整性能采样，停服后更换对应加载器的 [Probe 0.9.0](probe.md#安装)。
+
+- [群查询](operations.md#状态查询与只读问答)：`/mc 目标` 显示运行状态和在线玩家，`/mcinfo 目标` 另查性能。数据盘空间和窗口会话在设置面板查看，长回复遵循群消息合集阈值。
+- Probe 0.9.0 支持单次查询近 10 秒和近 60 秒指标，并按六个 10 秒槽汇总最近一分钟心跳，包含区块和堆内存。旧 Probe 仍可查近 10 秒。
+- [趋势库](operations.md#mc-服务器监控与趋势)启动时从 Schema 8 原地升级至 9。每分钟性能点独立入库并按 5、15、60 分钟合并，人数趋势和归档保留。旧版插件离线导入脚本已移除。
+- 公开 `main`、插件 ZIP 与主机 ZIP 的文档仅保留 [README](../../README.md) 和[用户手册](README.md)；完整源码包仍包含开发和设计文档。
+
+## 0.24.1 发布说明
 
 0.24.1 继续使用 `mcai-9`（A 端最低要求 AstrBot **v4.30.0**）。本次运行时改动仅涉及 **A 端（AstrBot 插件）**：若 B 端、托管窗口与 Probe `0.8.0` 已在 `0.24.0` 或 `0.23.1`，只需更新 A 端插件即可，无需重启 B 端、托管窗口或替换 Probe JAR；从更旧版本升级请按[升级步骤](operations.md#升级步骤)配套更新。随 B 包提供的 Probe `0.8.0` 构建与 `0.24.0` 相同。下载及校验见 [GitHub Release v0.24.1](https://github.com/KNaiFen/astrbot_plugin_mcops/releases/tag/v0.24.1)。
 
@@ -9,13 +18,11 @@
 
 ## 0.24.0 发布说明
 
-0.24.0 继续使用 `mcai-9`（A 端最低要求 AstrBot **v4.30.0**）。本次更新将 AstrBot 插件正式更名为 **`astrbot_plugin_mcops`（MC 运维台 / MCOps）**，插件包与仓库地址同步迁移至 `astrbot_plugin_mcops.zip` 与 [KNaiFen/astrbot_plugin_mcops](https://github.com/KNaiFen/astrbot_plugin_mcops)，数据目录与配置文件路径相应切换为 `AstrBot/data/plugin_data/astrbot_plugin_mcops/` 与 `astrbot_plugin_mcops_config.json`；B 端 Python 包 `mcai`、CLI `mcai host/tm`、`mcai_windows_host-0.24.0.zip` 与随包提供的 **Probe `0.8.0`** 保持完全兼容（Probe `0.8.0` 构建与 `0.23.1` 相同，已安装 `0.8.0` 的服无需替换 Probe JAR；已有 `0.23.1` 的 B 端与托管窗口继续兼容，按[升级步骤](operations.md#升级步骤)同步更新即可对齐版本）。从旧 `astrbot_plugin_mcai`（及可选旧 `astrbot_mcgetter`）升级请停掉 AstrBot 后使用新增的一键离线迁移脚本 `scripts/migrate_to_mcops.py`，详见[离线自动迁移](operations.md#从旧版插件离线自动迁移)。下载及校验见 [GitHub Release v0.24.0](https://github.com/KNaiFen/astrbot_plugin_mcops/releases/tag/v0.24.0)。
+0.24.0 继续使用 `mcai-9`（A 端最低要求 AstrBot **v4.30.0**）。本次更新将 AstrBot 插件正式更名为 **`astrbot_plugin_mcops`（MC 运维台 / MCOps）**，插件包与仓库地址同步迁移至 `astrbot_plugin_mcops.zip` 与 [KNaiFen/astrbot_plugin_mcops](https://github.com/KNaiFen/astrbot_plugin_mcops)，数据目录与配置文件路径相应切换为 `AstrBot/data/plugin_data/astrbot_plugin_mcops/` 与 `astrbot_plugin_mcops_config.json`；B 端 Python 包 `mcai`、CLI `mcai host/tm`、`mcai_windows_host-0.24.0.zip` 与随包提供的 **Probe `0.8.0`** 保持完全兼容（Probe `0.8.0` 构建与 `0.23.1` 相同，已安装 `0.8.0` 的服无需替换 Probe JAR；已有 `0.23.1` 的 B 端与托管窗口继续兼容，按[升级步骤](operations.md#升级步骤)同步更新即可对齐版本）。下载及校验见 [GitHub Release v0.24.0](https://github.com/KNaiFen/astrbot_plugin_mcops/releases/tag/v0.24.0)。
 
 | 模块 | 主要更新与修复（`823702a`） |
 |---|---|
 | 插件更名为 `astrbot_plugin_mcops`（MC 运维台） | 插件标识、展示名与仓库元数据更新为 `astrbot_plugin_mcops`／`MC 运维台`／`KNaiFen/astrbot_plugin_mcops`，同步切换数据目录（`plugin_data/astrbot_plugin_mcops`）、Dashboard Web API 前缀（`/astrbot_plugin_mcops/...`）、设置页标题（`MCOps 管理控制台`）、群内帮助与转发文案，以及 A 插件发行包名 `astrbot_plugin_mcops.zip`；保留 B 端 `mcai` 包与 CLI、`mcai-9` 协议、`mcai_windows_host-<版本>.zip` 与 Probe `0.8.0` 零破坏兼容，同步更新 `README.md` 与现行使用／设计／开发文档 |
-| 一键离线自动迁移脚本 `migrate_to_mcops.py` | 完整源码新增 `scripts/migrate_to_mcops.py`，支持以只读方式一次性将旧 `astrbot_plugin_mcai` 数据目录（`state.sqlite3` 经 SQLite 在线备份校验、四份运行时规则与 `knowledge/` 逐个比对 SHA-256）及配置，连同旧 `astrbot_mcgetter` 的 Schema 7 趋势库（升级至 Schema 8）与 `shared_group_sets` 监控共享／玩家通报规则合并迁入 `astrbot_plugin_mcops`；支持自动识别单平台适配器、`--dry-run` 预检、活库 WAL 拦截与 `--allow-uncheckpointed-wal` 安全合并、`--force` 备份及失败逆序回滚、自动跳过旧 RCON 凭据且不泄露任何密钥 |
-| 修复 `mcgetter` 群 scope `session:` 前缀迁移 | 修复 `scripts/migrate_mcgetter_db.py` 迁移旧 `mcgetter` v7 趋势库时保留 `session:<平台>:GroupMessage:<群号>` 前缀导致新插件按 `unified_msg_origin` 查不到旧服务器与历史趋势的问题；现自动剥离 `session:` 群 scope 前缀并补充回归测试，详见[离线自动迁移](operations.md#从旧版插件离线自动迁移) |
 
 ## 0.23.1 发布说明
 
@@ -33,7 +40,7 @@
 | 模块 | 主要更新与修复（`c2d725a..c25a302`） |
 |---|---|
 | Probe 0.7.0 文件收件箱与临时文件回收 | Probe 升至 `0.7.0`，重编全部八个目标，通过文件收件箱（`request_watch`）接单，消除托管服控制台的 `mcai_probe request` 刷屏；B 端回收 Probe 交互临时文件，清理超过 120 秒的孤儿文件，遇旧版 Probe 自动回退至控制台通道，详见[服内探针](probe.md) |
-| 双源 MC 服务器监控、趋势图与玩家进出通报 | A 端新增 `mcai/monitor/`，用 `mcstatus` 的 SLP 轮询外置公网服，也可监控管理员手动绑定的 B 端托管服。B 实例不会自动公开，`/mc` 不展示 B 端简介 `description`。在线人数每分钟采样，写入 SQLite Schema 8 的 `trends.sqlite3`，按 48h／7d／30d 分层压缩；中文趋势图最长查 3650 天，内置 SIL OFL-1.1 许可的 Noto Sans CJK 子集字体，并标出不可达时段。共享子群只能查询；主群或未共享群用无参 `/mc` 列表时，自动归档失联 10 天的外置服；玩家进出通报走独立发件箱，15 分钟后停止投递，已结算记录 7 天后清理。A 可独立启动监控，也可热接入 B；完整源码附 `scripts/migrate_mcgetter_db.py`，可离线单向迁入 mcgetter Schema 7 历史数据，详见[MC 服务器监控与趋势](operations.md#mc-服务器监控与趋势) |
+| 双源 MC 服务器监控、趋势图与玩家进出通报 | A 端新增 `mcai/monitor/`，用 `mcstatus` 的 SLP 轮询外置公网服，也可监控管理员手动绑定的 B 端托管服。B 实例不会自动公开，`/mc` 不展示 B 端简介 `description`。在线人数每分钟采样，写入 SQLite Schema 8 的 `trends.sqlite3`，按 48h／7d／30d 分层压缩；中文趋势图最长查 3650 天，内置 SIL OFL-1.1 许可的 Noto Sans CJK 子集字体，并标出不可达时段。共享子群只能查询；主群或未共享群用无参 `/mc` 列表时，自动归档失联 10 天的外置服；玩家进出通报走独立发件箱，15 分钟后停止投递，已结算记录 7 天后清理。A 可独立启动监控，也可热接入 B，详见[MC 服务器监控与趋势](operations.md#mc-服务器监控与趋势) |
 | 群指令体系收口为 `/mc*` 与 `/ai*` | 服务器监控与直接运维统一使用 `/mc*`：`/mc`、`/mclist`、`/mcdata`、`/mcget`、`/mcids`、`/mcadd`、`/mcbind`、`/mcbind upgrade`、`/mcunbind`、`/mcup`、`/mcdel`、`/mcpurge`、`/mccleanup`、`/mcswitch`、`/mccmd`、`/mcschedule`。管理员可用 `b:实例ID` 直达未绑定托管服，`/mcswitch` 强制停止或强制重启时必须用 `b:实例ID` 二次确认。`/ai*` 用于 AI 排障与任务协作，`/mcai…` 仅兼容 AI 指令；误发 `/aiserver`、`/aiswitch`、`/aicmd`、`/aischedule` 时会收到迁移提示，详见[常用群指令](../../README.md#常用群指令) |
 | 独立监控设置页、三路写锁与存储治理 | Web 设置面板新增「服务器监控」页签，集中管理群级监控开关、子群共享和玩家进出通报；A 端用三路异步写锁串行保护配置保存；B 端新增 `GET /management/monitor_players`，复用 Probe 文件收件箱做后台人数采样；A 端数据占用统计、清理及 VACUUM 纳入 `trends.sqlite3`，详见[服务器监控设置](configuration.md#服务器监控) |
 
@@ -44,7 +51,7 @@
 | 模块 | 主要更新与修复（`912cab3..f1b14cb`） |
 |---|---|
 | 群指令前缀切换为 `/ai` 与 `/ai` 帮助别名 | 全部 18 个群指令主前缀切换为 `/ai…`（`/aihelp`、`/ainew`、`/airun`、`/aisay`、`/aiapply`、`/aiserver`、`/aiask`、`/aicmd`、`/aiswitch`、`/aischedule` 等），保留旧版 `/mcai…` 作为兼容别名过渡，帮助文本、交互提示、设置页、`AGENTS.md` 模板与文档统一改为新前缀示例；新增裸 `/ai` 等价于 `/aihelp`（兼容自定义唤醒前缀与 `@Bot ai`），不拦截带普通参数的 `/ai …` 与 `/aichat`／`/airplane` 等非 MCAI 消息，并同步完善新旧前缀拼错、双斜杠与大小写提示，详见[常用群指令](../../README.md#常用群指令) |
-| 3 位短码与极简批准流程 | 待批方案短码由 6／8 位精简为 3 位大写十六进制（如 `9F2`，输入不区分大小写，生成时确定性避开本任务历史短码、同群活跃待批短码与同群活跃任务名，兼容升级前残留的 6／8 位短码）；`/ainew` 与 `/airun` 统一直接展示并支持 `/aiapply 短码`（兼容 `/aiapply 任务名 短码` 兜底，误发已失效旧短码时仍精准提示并附最新方案与新短码）；当本群进行中任务恰好仅有 1 个待批准方案且为 `/airun` 快通道时，管理员可直接发送无参数 `/aiapply` 免输短码批准（常规任务、无待批或多待批时均拒绝并列出指引），详见[任务、批准与停止](operations.md#任务批准与停止)与[目标与任务状态](../design/storage-and-recovery.md#目标与任务状态) |
+| 3 位短码与极简批准流程 | 待批方案短码由 6／8 位精简为 3 位大写十六进制（如 `9F2`，输入不区分大小写，生成时确定性避开本任务历史短码、同群活跃待批短码与同群活跃任务名，兼容升级前残留的 6／8 位短码）；`/ainew` 与 `/airun` 统一直接展示并支持 `/aiapply 短码`（兼容 `/aiapply 任务名 短码` 兜底，误发已失效旧短码时仍精准提示并附最新方案与新短码）；当本群进行中任务恰好仅有 1 个待批准方案且为 `/airun` 快通道时，管理员可直接发送无参数 `/aiapply` 免输短码批准（常规任务、无待批或多待批时均拒绝并列出指引），详见[任务、批准与停止](operations.md#任务批准与停止)与目标与任务状态 |
 | `/aicmd` 换行写法与前导 `/` 兼容 | `/aicmd` 支持首行 `/aicmd 实例ID`、第二行写单行 MC 命令的换行写法（同时兼容单行 `/aicmd 实例ID 命令`），仍严格拒绝多行多条命令与控制字符；A/B 共用校验自动剥离命令前导 `/`（如 `/spark tps` 规范为 `spark tps` 后再写入托管控制台，兼容游戏内命令复制习惯并保证回显过滤一致），停服与重启类命令继续拦截并提示改用 `/aiswitch`，详见[任务、批准与停止](operations.md#任务批准与停止) |
 
 ## 0.22.10 发布说明
@@ -94,7 +101,7 @@
 
 | 模块 | 主要更新与修复（`ac8bfea`） |
 |---|---|
-| Cyber 退避主／备独立审核模型与思考强度 | 为 Cyber 退避主模型与 Cyber 退避备用模型新增可选的独立审核模型与独立审核思考强度配置（`cyber_review_provider_id`、`cyber_review_reasoning_effort`、`cyber_backup_review_provider_id`、`cyber_backup_review_reasoning_effort`）及独立审核容错通道 `cyber_review_failover`；审核模型留空时默认沿用对应 Cyber 排障模型，但仍可单独指定审核思考强度（例如排障用 `max`、审核用 `high`／`low`），全留空则完全保持既有行为；同步补齐保存校验、Cyber 主／备页签表单控件、14 项能力测试的审核探测与过期联动，以及[配置说明](configuration.md)与[存储与恢复设计](../design/storage-and-recovery.md) |
+| Cyber 退避主／备独立审核模型与思考强度 | 为 Cyber 退避主模型与 Cyber 退避备用模型新增可选的独立审核模型与独立审核思考强度配置（`cyber_review_provider_id`、`cyber_review_reasoning_effort`、`cyber_backup_review_provider_id`、`cyber_backup_review_reasoning_effort`）及独立审核容错通道 `cyber_review_failover`；审核模型留空时默认沿用对应 Cyber 排障模型，但仍可单独指定审核思考强度（例如排障用 `max`、审核用 `high`／`low`），全留空则完全保持既有行为；同步补齐保存校验、Cyber 主／备页签表单控件、14 项能力测试的审核探测与过期联动，以及[配置说明](configuration.md)与存储与恢复设计 |
 
 ## 0.22.5 发布说明
 
@@ -104,7 +111,7 @@
 |---|---|
 | Responses 托管搜索自动剥离与回放降级 | 统一兼容 `web_search` 与带空格 `web search` 拒绝文案；面对拒绝 `external_web_access` 参数或 `web_search_call` 多轮回放项、但只返回泛化 `does not support web search` 报错的第三方 Responses 中转站（如代理托管联网搜索的 `deepseek-flash` 等网关），`search_compatible_call` 自动按阶梯先剥离回放项／再剥离缓存或实时参数并用裸 `{"type": "web_search"}` 重试，且仅在重试成功后持久化对应槽位降级标记，真正不支持搜索的模型仍准确关闭搜索且不污染标记 |
 | 能力测试 `not support` 分类与自动配置修正 | 放宽能力测试不支持判定正则（兼容 `does not support ...` 与 `not supported`），使不支持项（如 `web_search_preview`、`alpha_search` 等）正确归类为「明确不支持」并随全量测试自动关闭开关，不再误显示为红色失败 |
-| 思考强度 `max` 前后端支持 | 设置页思考强度候选项列表新增 `max`；后端 `cap_reasoning_effort()` 纳入 `max` 等级，使配置 `max` 后经验归档仍正确降至 `low`、`/mcaiask` 只读问答仍正确封顶至 `high`；同步更新[配置说明](configuration.md)与[集成设计](../design/integrations.md) |
+| 思考强度 `max` 前后端支持 | 设置页思考强度候选项列表新增 `max`；后端 `cap_reasoning_effort()` 纳入 `max` 等级，使配置 `max` 后经验归档仍正确降至 `low`、`/mcaiask` 只读问答仍正确封顶至 `high`；同步更新[配置说明](configuration.md)与集成设计 |
 
 ## 0.22.4 发布说明
 
@@ -115,7 +122,7 @@
 | OpenAI Compatible 模型接口全面兼容 | 集中统一 AstrBot 提供商协议识别，除 `openai_chat_completion` 与 `openai_responses` 外，自动放行基于 `ProviderOpenAIOfficial` 的 OpenAI Chat Completions 兼容适配器（如 OpenRouter、智谱、Groq、xAI、AiHubMix、小米、LongCat、MiraRouter、SSYCloud 及自定义子类），原生 Gemini／Anthropic 继续明确拒绝；补齐第三方 Chat Completions 网关兼容处理（能力测试 `max_completion_tokens` 拒绝自动回退 `max_tokens`、生产／只读问答／测试的工具 `strict` 拒绝自动剥离记忆、审核 `response_format` 拒绝降级与单一外层 JSON 代码围栏容错并保持严格字段与重复键校验、兼容 `finish_reason="end_turn"` 及常见 400／422 参数拒绝格式） |
 | 四槽位独立业务能力与运行时跟随 | 主排障沿用原 7 项顶层能力配置平滑兼容老配置，备用排障、Cyber 退避主、Cyber 退避备分别新增紧凑对象块 `backup_capabilities`、`cyber_capabilities`、`cyber_backup_capabilities`（显式独立、默认保守关闭，不隐式继承主模型），独立管理托管搜索开关／格式／模式、`alpha/search` 独立搜索、进度汇报转发与远程上下文压缩开关／模式；主备及 Cyber 切换时系统提示词前缀、托管搜索、`mc_search` 路由、进度转发与压缩中途切槽的远程压缩策略全部按当前生效槽位独立运行并在同槽位内保持前缀稳定 |
 | 四槽位统一 14 项能力测试与独立回写 | 主模型、备用模型、Cyber 主模型与 Cyber 备用模型统一支持完整 14 项能力测试及单项重测（Chat 模型跳过 Responses 专属项，未配思考强度时临时探测 `medium` 不改配置），全量测试结束后仅自动回写所属槽位配置（优先选用 `web_search` 与流式触发、进度转发不自动强开、单项重测不改配置），并按各槽位自己的托管搜索模式独立判断过期 |
-| 设置页「模型与能力」页内选项卡重构 | 将「模型与能力」拆分为「主模型」「备用模型」「Cyber 主模型」「Cyber 备用模型」四个对称页内选项卡（支持键盘方向键／`Home`／`End` 切换），集中呈现各槽位模型配置、7 项独立能力、Chat／Responses 协议提示、「测试中／需重测」徽标与能力测试结果，支持表单验证自动跳转隐藏页签、单次「保存 A 设置」提交全部槽位并同步刷新过期徽标，以及测试自动配置完成后的即时回显；同步更新[配置说明](configuration.md)与[设计文档](../design/agent.md) |
+| 设置页「模型与能力」页内选项卡重构 | 将「模型与能力」拆分为「主模型」「备用模型」「Cyber 主模型」「Cyber 备用模型」四个对称页内选项卡（支持键盘方向键／`Home`／`End` 切换），集中呈现各槽位模型配置、7 项独立能力、Chat／Responses 协议提示、「测试中／需重测」徽标与能力测试结果，支持表单验证自动跳转隐藏页签、单次「保存 A 设置」提交全部槽位并同步刷新过期徽标，以及测试自动配置完成后的即时回显；同步更新[配置说明](configuration.md)与设计文档 |
 
 ## 0.22.3 发布说明
 
@@ -136,7 +143,7 @@
 | 独立测试服标记与双端防越权 | `instances.json` 新增可选布尔项 `is_test`（默认 `false`，支持在线热重载），设置页实例配置与「运行概览」新增独立测试服勾选开关与 `测试服` 徽标，`/mcaiserver` 同步显示 `[测试服]` 标识；配置加载与热更新禁止独立测试服与其他实例目录父子包含，并禁止在独立测试服上套娃创建任务副本；任务绑定时 A 端持久化 `is_test` 快照并通过 `expected_is_test` 交 B 端实时复核——独立测试服中途降权为正式服后 B 端立即拒绝测试请求，原正式服任务中途热升权后仍严格执行正式服停服备份流程；独立测试服安装工作区制品不再要求正式服发布即可 `/mcaidone` 验收 |
 | 测试服分级权限与启动依赖护栏 | 统一测试目标（独立测试服与当前任务隔离副本 `environment=test`）权限分流：纯数据配置（`.properties`／`.toml`／`.yml`／`.yaml`／`.json`／`.json5`／`.cfg`／`.conf`／`.ini`／`.snbt`、`eula.txt`）、`delete_path`、NBT／区块／方块、启停验证在 A/B 双端核对启动依赖明确后免审免批自动入队（`test_direct`）；下载安装制品（`install_download`）、PowerShell 脚本（`script`／`mc_exec`）、修改 `start.bat` 及递归引用的 JVM `@args` 参数文件、启动依赖无法静态确认的操作、恢复与单独一步 `prepare_test` 免人工 `/mcaiapply` 批准但保留静态高危拦截与独立 AI 审核（按 `target_is_test` 测试服五条底线把关，通过即自动入队）；启动依赖解析兼容 `title`、`chcp`、`goto:LABEL` 及 `%SystemRoot%/System32/timeout.exe` 等常见整合包批处理写法并继续拦截本地伪造可执行文件；测试服 `mc_console_send` 强制核实 `java_running=true`，禁用 `stop`/`restart`/`end`（改走结构化步骤），常规安全单行 MC 命令免审直通、含 Shell 元字符或宿主机冲突命令名自动转独立审核；正式服所有变更、多轮提案、定时维护与 `copy_test_world` 保持原审核、审批与备份机制不变 |
 | 测试服免备份留停服、安全删除与资源预检 | 测试服文件修改取消自动 `snapshot` 备份，严格保留自动停服与原运行状态下的自动复启；新增仅限测试服使用的 `delete_path` 步骤（正式服 A/B 双端拒绝、代码硬锁实例目录、禁止根目录及符号链接／NTFS 联接点穿透、删目录须显式 `recursive=true`）；升级 `prepare_test` 与 `copy_test_world` 磁盘余量预检（至少预留 1 GiB 或 5% 余量并扣除同卷并发预留，`copy_test_world` 联合核算备份卷与副本卷，源路径防重叠控制数据与工作区）与宿主机可用内存预检（递归解析 `start.bat` 与 `@args` 中的 `-Xms`/`-Xmx`）；仅使用隔离测试副本验证配置而未构建工作区制品的任务，在 `/mcaidone` 验收时自动停服、关窗并清理副本以释放全局试服名额 |
-| 测试目标工具补齐与工作区作用域 | 为 `mc_status`、`mc_inventory`、`mc_verify`、`mc_exec` 及全部 7 个 Probe 工具（`mc_players`、`mc_metrics`、`mc_chunks`、`mc_runtime`、`mc_objects`、`mc_profile`、`mc_inspect`）补齐 `environment=test` 支持并在转发 Probe 时剥离路由字段，`/mcaiask` 仍严格禁止查询隔离副本；`mc_workspace(mode="exec")` 仅在任务绑定独立测试服时免除已批准多轮方案前置条件（仍保留静态拦截与独立审核），正式服任务即使已建隔离副本也保持原限制不变；同步更新[配置说明](configuration.md)、[运行维护](operations.md)与[设计文档](../design/agent.md) |
+| 测试目标工具补齐与工作区作用域 | 为 `mc_status`、`mc_inventory`、`mc_verify`、`mc_exec` 及全部 7 个 Probe 工具（`mc_players`、`mc_metrics`、`mc_chunks`、`mc_runtime`、`mc_objects`、`mc_profile`、`mc_inspect`）补齐 `environment=test` 支持并在转发 Probe 时剥离路由字段，`/mcaiask` 仍严格禁止查询隔离副本；`mc_workspace(mode="exec")` 仅在任务绑定独立测试服时免除已批准多轮方案前置条件（仍保留静态拦截与独立审核），正式服任务即使已建隔离副本也保持原限制不变；同步更新[配置说明](configuration.md)、[运行维护](operations.md)与设计文档 |
 
 ## 0.22.1 发布说明
 
@@ -146,7 +153,7 @@
 |---|---|
 | 上游 Cyber／安全策略风控三层检测 | 升级上游网络安全与内容策略风控拦截识别：在异常通道（`None`／`400`／`403`／`422`，含 Responses 流式 SSE `event: error` 与 `response.failed`）优先提取结构化错误码（`cyber_policy`、`cybersecurity_risk`、`invalid_prompt`、`content_policy_violation`、`content_filter`、`ResponsibleAIPolicyViolation`）并用官方 Cyber／Daybreak／Usage Policy 拦截文案兜底，同时在 HTTP 200 响应通道识别 `content_filter`、结构化 `refusal` 块与无工具 Cyber 屏蔽横幅（不再误作正常回复发进群），并彻底消除流式风控误判无限重试与 403 慢重试；严格排除 429 限流、5xx 过载与常规 401／403 认证权限错误 |
 | 独立 Cyber 风控退避主／备通道 | 新增 `cyber_fallback_action`（默认 `pause` 立即暂停并通知，`fallback` 通知并自动切换至独立 Cyber 退避模型继续）及独立的 Cyber 主／备提供商与思考强度配置，与正常排障／审核主备解耦且绝不误切正常备用模型；任务内（主排障、远程／本地上下文压缩、独立审核、审核历史压缩）按任务级粘性持久沿用至结案（不影响其他任务），验收归档、`/mcaiask` 只读问答与群图片识别全部纳入退避并确保触发即通知，Cyber 主再撞风控可切 Cyber 备试一次、双撞即暂停／停止，`/mcaistatus` 准确显示当前退避槽位 |
-| 可选 `CYBER_AGENTS.md` 前置说明与分开能力测试 | 新增第 4 份运行时规则模板 `mcai/cyber_rules.md`（首次自动安装为插件数据目录 `CYBER_AGENTS.md`，升级不覆盖，接入设置页差异与模板管理），开启 `enable_cyber_prompt` 且实际走 Cyber 退避模型时拼在全部系统提示词最前方，正常模型前缀零改动且不影响待批方案 `rules_hash`；设置页新增「Cyber 风控退避」配置分组与「保存并测试 Cyber 主模型」「保存并测试 Cyber 备用模型」两套独立 6 项能力测试（支持单项重测与过期提示，不改动主模型开关），同步更新[配置说明](configuration.md)与[设计文档](../design/storage-and-recovery.md) |
+| 可选 `CYBER_AGENTS.md` 前置说明与分开能力测试 | 新增第 4 份运行时规则模板 `mcai/cyber_rules.md`（首次自动安装为插件数据目录 `CYBER_AGENTS.md`，升级不覆盖，接入设置页差异与模板管理），开启 `enable_cyber_prompt` 且实际走 Cyber 退避模型时拼在全部系统提示词最前方，正常模型前缀零改动且不影响待批方案 `rules_hash`；设置页新增「Cyber 风控退避」配置分组与「保存并测试 Cyber 主模型」「保存并测试 Cyber 备用模型」两套独立 6 项能力测试（支持单项重测与过期提示，不改动主模型开关），同步更新[配置说明](configuration.md)与设计文档 |
 
 ## 0.22.0 发布说明
 

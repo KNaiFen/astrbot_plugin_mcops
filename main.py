@@ -95,6 +95,7 @@ MEMBER_COMMANDS = frozenset(
         "aiplan",
         "aiask",
         "mc",
+        "mcinfo",
         "mclist",
         "mcdata",
         "mcget",
@@ -158,7 +159,7 @@ HELP_TEXT = (
     "• 结束任务： “/aidone 任务名 [归档|不归档]” （暂停或有未完成多轮方案时默认仅收尾，否则默认验收并归档；也支持 --archive／--no-archive／手动）。\n"
     "\n"
     "【MC 监控与控服】\n"
-    "• 群成员： “/mc [目标]” 查在线人数或单服详情， “/mclist” 仅列在用服务器， “/mcget 目标” 查地址， “/mcids” 列全部编号。\n"
+    "• 群成员： “/mc [目标]” 查在线人数与玩家， “/mcinfo 目标” 查单服详情， “/mclist” 仅列在用服务器， “/mcget 目标” 查地址， “/mcids” 列全部编号。\n"
     "• 趋势： “/mcdata [目标] [时间]” ，例如 “/mcdata 1 12h” 或 “/mcdata 7d” 。\n"
     "• 定时计划：群成员使用 “/mctime list” ，管理员使用 “/mctime pause|resume|delete 编号” 。\n"
     "• 管理员： “/mcadd 名称 地址” 、 “/mcbind B实例ID [显示名] [公开地址]” 、 “/mcbind upgrade 目标 B实例ID” 、 “/mcunbind 目标 [外置地址]” 。\n"
@@ -1259,7 +1260,10 @@ class MCAI(Star):
 
     async def monitor_text(self, command, tail, access, is_admin, trace_id):
         scope = access.data_scope_id
-        if command == "mc" and tail:
+        if command == "mcinfo" and not tail:
+            raise ValueError("用法：“/mcinfo 目标” 查看服务器详细运行状态")
+        if command in {"mc", "mcinfo"} and tail:
+            detailed = command == "mcinfo"
             target = await self.resolve_monitor_target(
                 scope, tail, is_admin, allow_direct=True
             )
@@ -1267,15 +1271,20 @@ class MCAI(Star):
                 snapshot = await self.monitor_service.query_snapshot(
                     target, include_players=True
                 )
-                return format_status(target, snapshot, include_players=True)
+                text = format_status(target, snapshot, include_players=True)
+                if detailed:
+                    if snapshot is not None and snapshot.latency_ms is not None:
+                        text += f"\n探测延迟：{snapshot.latency_ms:.0f} ms"
+                    text += "\n外置服无 Probe 性能数据。"
+                return text
             return await server_status(
                 self.tasks.client,
                 self.store,
                 "server-" + trace_id,
                 target.managed_instance,
-                is_admin,
                 label=format_target(target),
                 public_host=target.host,
+                detailed=detailed,
             )
         if command == "mc":
             removed = (

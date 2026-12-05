@@ -260,6 +260,7 @@ class MonitorService:
                         status.online_count,
                         timestamp=timestamp,
                         expected_source=target.source,
+                        perf=status.perf,
                     )
                 if (
                     not result.accepted

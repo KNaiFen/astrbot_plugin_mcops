@@ -68,6 +68,7 @@ def inspect_trend_database(db_path: Path | str) -> dict[str, Any]:
             "deleted_server_count": 0,
             "trend_point_count": 0,
             "trend_gap_count": 0,
+            "perf_point_count": 0,
             "complete": True,
         }
 
@@ -88,6 +89,11 @@ def inspect_trend_database(db_path: Path | str) -> dict[str, Any]:
         ).fetchone()
         points = conn.execute("SELECT count(*) FROM trend_points").fetchone()[0]
         gaps = conn.execute("SELECT count(*) FROM trend_gaps").fetchone()[0]
+        perf_points = (
+            conn.execute("SELECT count(*) FROM perf_points").fetchone()[0]
+            if schema_version >= 9
+            else 0
+        )
     return {
         "exists": True,
         "bytes": database_bytes + wal_bytes,
@@ -101,6 +107,7 @@ def inspect_trend_database(db_path: Path | str) -> dict[str, Any]:
         "deleted_server_count": deleted,
         "trend_point_count": points,
         "trend_gap_count": gaps,
+        "perf_point_count": perf_points,
         "complete": True,
     }
 

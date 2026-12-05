@@ -158,7 +158,7 @@ Responses 开启远程压缩后，达到 85%、超过输入额度或服务商报
 | `SUMMARY_AGENTS.md` | `mcai/summary_rules.md` | 整理模型：压缩历史、验收归档和保留事实来源 |
 | `CYBER_AGENTS.md` | `mcai/cyber_rules.md` | Cyber 退避前置说明：仅在启用 `enable_cyber_prompt` 且实际走 Cyber 退避模型时拼在全部系统提示词最前方 |
 
-整理规则在同一文件内分通用事实准则、任务中途历史压缩和结案经验归档。中途摘要保留待办、下一步与未同步群内的线索；结案按顶部元信息和六个三级小节输出，先给结论及适用条件。归档优先流式接收（不支持时自动回退）并将高于 `low` 的思考强度降至 `low`，提供最多三条相关有效旧案例；只有明确修正或覆盖旧结论才声明替代编号。完整模板与检索分页见[经验文档](../design/storage-and-recovery.md#经验文档)。不新增配置项或规则文件，旧案例仍可读取。
+整理规则在同一文件内分通用事实准则、任务中途历史压缩和结案经验归档。中途摘要保留待办、下一步与未同步群内的线索；结案按顶部元信息和六个三级小节输出，先给结论及适用条件。归档优先流式接收（不支持时自动回退）并将高于 `low` 的思考强度降至 `low`，提供最多三条相关有效旧案例；只有明确修正或覆盖旧结论才声明替代编号。完整模板与检索分页见经验文档。不新增配置项或规则文件，旧案例仍可读取。
 
 可以分别编辑。已有任务先暂停再修改，下一轮或续接时读取。执行或审核规则变化后，待批准方案须重新提案和审核；整理规则变化从下一次压缩或验收起生效。已提交的操作仍用原编号核对。
 
@@ -168,7 +168,7 @@ Responses 开启远程压缩后，达到 85%、超过输入额度或服务商报
 - **采用新模板**：确认后先在同一目录生成 `AGENTS.bak-<时间戳>.md` 等备份，再覆盖规则并更新基线。
 - **已人工合并**：在文件中手工合并并保存后再点击，只更新基线，保留文件内容。
 
-查询使用 `mc_query.argv`，低频工具和专项流程通过 `mc_tools` 按需加载，见[工具分工](../design/agent.md#工具分工)和[查询用法](queries.md)。
+查询使用 `mc_query.argv`，低频工具和专项流程通过 `mc_tools` 按需加载，见工具分工和[查询用法](queries.md)。
 
 定时唤醒的两个上限可在「模型与能力 → 模型用量与费用保护」修改，保存后对新预约生效。管理员补充、批准方案、续接或在任务看板立即唤醒后，连续次数从零开始。
 
@@ -261,7 +261,7 @@ BAT 的自动重启循环保留。主动停服监听本次新输出，收到约�
 
 Modrinth 公开 API 无需令牌。CurseForge 在A插件设置的高级项填写，密钥只保存在A配置中，仅返回已配置状态；支持替换、清空和官方只读接口测试。B不访问MCAI外网，密钥不提供给模型。分发受限或无官方下载地址时明确失败。
 
-A 工作区按任务目录保存源码、现场 MOD、反编译结果和构建输出。`mc_workspace` 可从 B 拉取文件、检查 JAR、读取反编译与映射结果、生成补丁 JAR 和登记制品。外部 Java 工具只在 A 端使用，固定版本和 SHA-256 校验通过后才加载。首次反编译或映射时，如果没有预置，A 通过环境代理从 Maven Central 下载到插件数据目录 `tools/workspace/`。离线部署可在源码目录运行 `scripts/setup_workspace_tools.py --target <A数据目录>/tools/workspace` 提前准备；各依赖与许可见[第三方组件](../development/third-party.md#a-端工作区-java-工具)。
+A 工作区按任务目录保存源码、现场 MOD、反编译结果和构建输出。`mc_workspace` 可从 B 拉取文件、检查 JAR、读取反编译与映射结果、生成补丁 JAR 和登记制品。外部 Java 工具只在 A 端使用，固定版本和 SHA-256 校验通过后才加载。首次反编译或映射时，如果没有预置，A 通过环境代理从 Maven Central 下载到插件数据目录 `tools/workspace/`。离线部署可在源码目录运行 `scripts/setup_workspace_tools.py --target <A数据目录>/tools/workspace` 提前准备；各依赖与许可见第三方组件。
 
 经审核、在已批准方案内执行的 PowerShell 7.3+ 命令以 AstrBot 的 Windows 账号运行。若找到 JDK，会注入 `MCAI_WORKSPACE_JAVA`、`MCAI_WORKSPACE_JAVAC`、`MCAI_WORKSPACE_JAVAP` 和 `MCAI_WORKSPACE_JAR`；若有已校验的 ASM 工具，会注入 `MCAI_WORKSPACE_TOOLS_DIR` 和 `MCAI_WORKSPACE_ASM_CP`。常规 PowerShell 用法无需额外安装 Java。试服地址和端口在 B 的 `host.json` 全局配置，实例只配置复制清单，流程见 [MOD 试玩与发布](operations.md#mod-试服试玩与正式发布)。
 

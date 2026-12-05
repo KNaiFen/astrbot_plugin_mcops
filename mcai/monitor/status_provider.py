@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Protocol
@@ -15,12 +16,62 @@ MANAGED_BATCH_LIMIT = 64
 
 
 @dataclass(frozen=True)
+class ServerPerfSample:
+    tps_mean: float
+    tps_min_10s: float
+    mspt_mean: float
+    mspt_max_10s: float
+    mspt_max_tick: float
+    slow_ticks: int
+    loaded_chunks_mean: float
+    loaded_chunks_max: int
+    forced_chunks_max: int
+    heap_used_bytes_mean: float
+    heap_used_bytes_max: int
+    heap_max_bytes: int | None
+
+
+def parse_perf_sample(raw: object) -> ServerPerfSample | None:
+    try:
+        if not isinstance(raw, dict) or type(raw["partial"]) is not bool:
+            raise ValueError("partial 必须为布尔值")
+        for field, upper in (
+            ("window_seconds", 60),
+            ("elapsed_ms", 60000),
+            ("slices_10s", 6),
+        ):
+            if type(raw[field]) is not int or not 1 <= raw[field] <= upper:
+                raise ValueError(f"{field} 超出取值范围")
+        values = {}
+        for field in ServerPerfSample.__dataclass_fields__.values():
+            name = field.name
+            value = raw[name]
+            if name == "heap_max_bytes" and value is None:
+                values[name] = None
+                continue
+            # Integers must fit SQLite; real sums must remain finite in an hour bucket.
+            valid = (
+                type(value) in (int, float) and 0 <= value <= sys.float_info.max / 128
+                if field.type is float
+                else type(value) is int and 0 <= value < 2**63
+            )
+            if not valid:
+                raise ValueError(f"{name} 不是有效的非负数")
+            values[name] = float(value) if field.type is float else value
+        return ServerPerfSample(**values)
+    except (KeyError, ValueError) as exc:
+        LOG.warning("忽略无效的 Probe 分钟性能样本：%s", exc)
+        return None
+
+
+@dataclass(frozen=True)
 class ServerStatusSnapshot:
     online_count: int
     players: tuple[str, ...] = ()
     players_complete: bool = False
     max_players: int | None = None
     latency_ms: float | None = None
+    perf: ServerPerfSample | None = None
 
 
 class StatusProvider(Protocol):
@@ -72,6 +123,7 @@ class ManagedProbeProvider:
             item["online_count"],
             tuple(item["players"]) if include_players else (),
             include_players and item["players_complete"],
+            perf=parse_perf_sample(item["perf"]) if "perf" in item else None,
         )
 
     @staticmethod

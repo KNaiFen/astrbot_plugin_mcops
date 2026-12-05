@@ -5,6 +5,7 @@ import copy
 import ipaddress
 import json
 import re
+import time
 import uuid
 from collections import deque
 from contextlib import aclosing
@@ -338,11 +339,11 @@ def bounded_ask_result(result):
         half //= 2
 
 
-def state_text(row):
+def state_text(row, *, prefix="MC "):
     running = (
         "未知" if row["state_unknown"] else "运行中" if row["running"] else "已停止"
     )
-    return f"窗口{'在线' if row['window_online'] else '离线'}，MC {running}"
+    return f"窗口{'在线' if row['window_online'] else '离线'}，{prefix}{running}"
 
 
 class Reads:
@@ -400,8 +401,90 @@ class Reads:
         await asyncio.gather(*(cancel(key) for key in self.background))
 
 
+def performance_lines(meta, sample, window):
+    windows = {item["window_seconds"]: item for item in sample.get("extra_windows", ())}
+    windows[window] = sample
+    for seconds, item in sorted(windows.items()):
+        tick = item.get("tick_ms") or {}
+        tps, mean = item.get("tps"), tick.get("mean")
+        if item.get("ticks") == 0:
+            tps = None
+        tps_text = f"{tps:.2f}" if tps is not None else "无样本"
+        mspt_text = f"{mean:.2f}" if mean is not None else "无样本"
+        if mean is not None and (maximum := tick.get("max")) is not None:
+            mspt_text += f" / MAX {maximum:.1f}（慢拍 {tick['slow_ticks']}）"
+        yield f"近 {seconds} 秒：TPS {tps_text}，MSPT {mspt_text}"
+
+    dimensions = {
+        "minecraft:overworld": "主世界",
+        "minecraft:the_nether": "下界",
+        "minecraft:the_end": "末地",
+    }
+    worlds = sample.get("worlds", ())
+    if worlds:
+        loaded = sum(world["loaded_chunks"] for world in worlds)
+        forced = sum(world.get("forced_chunks") or 0 for world in worlds)
+        active = [world for world in worlds if world["loaded_chunks"] > 0]
+        details = " / ".join(
+            f"{dimensions.get(world['dimension'], world['dimension'])} {world['loaded_chunks']:,}"
+            for world in active[:3]
+        )
+        if len(active) > 3:
+            details += f" 等 {len(active)} 个维度"
+        suffix = f" · {details}" if details else ""
+        yield f"已加载区块：{loaded:,}（强加载 {forced:,}{suffix}）"
+
+    jvm = meta.get("jvm") or {}
+    if heap := jvm.get("heap"):
+        used = heap["used"] / 1024**3
+        if maximum := heap.get("max"):
+            yield f"JVM 堆内存：{used:.1f} / {maximum / 1024**3:.1f} GiB（{heap['used'] / maximum:.0%}）"
+        else:
+            yield f"JVM 堆内存：已用 {used:.1f} GiB"
+
+    gc = jvm.get("gc") or {}
+    pause, total = sample.get("gc_pause_ms"), gc.get("collection_time_ms")
+    count = gc.get("count") or sample.get("gc_count")
+    if pause or count or total:
+        info = []
+        if count:
+            info.append(f"{count} 次")
+        if pause:
+            info.append(f"停顿 {pause:g} ms")
+            if maximum := gc.get("gc_max_pause_ms"):
+                info.append(f"最长 {maximum:g} ms")
+            if affected := sample.get("gc_affected_ticks"):
+                info.append(f"影响 {affected} 拍")
+        elif total is not None:
+            info.append(f"总耗时 {total:g} ms")
+        yield f"GC（近 {window} 秒）：{' · '.join(info)}"
+
+    control = sample.get("tick_control") or {}
+    if control.get("frozen"):
+        yield "Tick 已冻结"
+    if control.get("sprinting"):
+        yield "Tick 正在加速"
+    if (target := control.get("target_tps", 20)) != 20:
+        yield f"目标 TPS：{target:g}"
+    backlog = sum(
+        world.get(field) or 0
+        for world in worlds
+        for field in ("block_scheduled_backlog", "fluid_scheduled_backlog")
+    )
+    if backlog >= 1000:
+        yield f"计划刻积压偏高：{backlog:,}"
+    mean = (sample.get("tick_ms") or {}).get("mean")
+    if mean:
+        for dimension in sample.get("dimensions", ()):
+            cost = dimension["tick_ms"].get("mean") or 0
+            if cost >= 35 and cost >= mean * 0.5:
+                name = dimension["dimension"]
+                yield f"维度耗时偏高：{dimensions.get(name, name)}（平均 {cost:.1f} ms）"
+                break
+
+
 async def server_status(
-    client, store, identity, instance, admin, *, label, public_host=""
+    client, store, identity, instance, *, label, public_host="", detailed=False
 ):
     reads = Reads(client, identity, store)
     try:
@@ -411,15 +494,25 @@ async def server_status(
             if row is None:
                 raise ValueError("实例不存在；用 “/mc” 查看本群服务器。")
             test = " [测试服]" if row.get("is_test") and "[测试服]" not in label else ""
-            lines = [f"{label}{test}：{state_text(row)}"]
+            running = row["running"] and not row["state_unknown"]
+            state = state_text(row, prefix="")
+            processes = row.get("java_processes", ())
+            if running and len(processes) == 1:
+                created = processes[0].get("created")
+                now = time.time()
+                if type(created) in (int, float) and 0 < created <= now:
+                    hours, minutes = divmod(int(now - created) // 60, 60)
+                    days, day_hours = divmod(hours, 24)
+                    uptime = (
+                        f"{days}d{day_hours}h"
+                        if days
+                        else f"{hours}h{minutes:02}m"
+                        if hours
+                        else f"{minutes}m"
+                    )
+                    state += f" · 已运行 {uptime}"
+            lines = [f"{label}{test}：{state}"]
             metrics = await reads.call(row, "metrics", {"view": "summary"})
-            if admin:
-                lines.extend(
-                    [
-                        f"B 数据盘剩余：{metrics['disk_free_bytes'] / 1024**3:.1f} GiB",
-                        f"窗口会话：{row['session_id'] or '无'}",
-                    ]
-                )
     except BACKEND_ERRORS as exc:
         return (
             f"连不上 B：{str(exc) or '请求超时'}"
@@ -428,13 +521,20 @@ async def server_status(
         )
 
     probe = metrics["probe"]
-    if not probe["available"]:
+    if not running:
+        lines.append(
+            "当前无法读取 Probe 玩家及性能数据。"
+            if detailed
+            else "当前无法读取在线玩家。"
+        )
+    elif not probe["available"]:
+        missing = "未发现" in probe["reason"]
         lines.append(
             "未安装 Probe，无性能数据"
-            if "未发现" in probe["reason"]
+            if missing
             else f"Probe 不可用：{probe['reason']}"
         )
-        if public_host and row["running"] and not row["state_unknown"]:
+        if public_host and missing:
             from .monitor.slp_client import query_slp
 
             if snapshot := await query_slp(public_host, include_players=True):
@@ -443,8 +543,6 @@ async def server_status(
                     from .monitor.formatters import format_player_names
 
                     lines.append("玩家：" + format_player_names(list(snapshot.players)))
-    elif row["state_unknown"] or not row["running"]:
-        lines.append("当前无法读取 Probe 玩家及性能数据。")
     else:
 
         async def read_probe(kind, **args):
@@ -456,7 +554,7 @@ async def server_status(
                 reads.background.discard(job["id"])
                 if job["status"] != "completed":
                     raise RemoteError(job.get("error", "未取得 Probe 结果"))
-                items = job["items"][1:]  # The first entry describes the Probe result.
+                items = list(job["items"])
                 while not job["complete"]:
                     job = await client.request(
                         "GET",
@@ -492,41 +590,48 @@ async def server_status(
                             offset = chunk["next_offset"]
                         body = json.loads("".join(parts))
                     rows.append(body)
-                return rows
+                return rows[0], rows[1:]
 
         try:
-            players, samples = await asyncio.gather(
-                read_probe("players"),
-                read_probe("metrics", window_seconds=10),
-                return_exceptions=True,
-            )
+            queries = [read_probe("players")]
+            if detailed:
+                multi = "metrics_multi_window" in probe.get("capabilities", ())
+                window = 60 if multi else 10
+                extra = {"extra_windows": [10]} if multi else {}
+                queries.append(read_probe("metrics", window_seconds=window, **extra))
+            players, *samples = await asyncio.gather(*queries, return_exceptions=True)
             if isinstance(players, Exception):
                 lines.append(f"在线玩家：读取失败（{str(players) or '请求超时'}）")
             else:
+                _, players = players
+                names = []
+                for player in players:
+                    name, latency = player["name"], player.get("latency_ms")
+                    if player.get("simulated"):
+                        name += "[模拟]"
+                    elif type(latency) is int and latency >= 0:
+                        name += f"[{latency}ms]"
+                    names.append(name)
                 lines.append(
                     f"在线玩家：{len(players)} 人"
-                    + (
-                        " · " + "、".join(player["name"] for player in players)
-                        if players
-                        else ""
-                    )
+                    + (" · " + "、".join(names) if names else "")
                 )
-            if isinstance(samples, Exception):
-                lines.append(f"TPS／MSPT：读取失败（{str(samples) or '请求超时'}）")
-            elif samples:
-                sample = samples[0] if isinstance(samples[0], dict) else {}
-                tick_ms = sample.get("tick_ms")
-                tps = sample.get("tps")
-                mspt = tick_ms.get("mean") if isinstance(tick_ms, dict) else None
-                lines.append(
-                    f"近 10 秒：TPS {round(tps, 2) if tps is not None else '无样本'}，MSPT {round(mspt, 2) if mspt is not None else '无样本'}"
-                )
-            else:
-                lines.append("近 10 秒：TPS／MSPT 无样本。")
+            if detailed:
+                (result,) = samples
+                if isinstance(result, Exception):
+                    lines.append(f"TPS／MSPT：读取失败（{str(result) or '请求超时'}）")
+                else:
+                    meta, rows = result
+                    sample = rows[0] if rows else {}
+                    if multi and not sample.get("extra_windows"):
+                        lines.append("近 10 秒：TPS 无样本，MSPT 无样本")
+                    lines.extend(performance_lines(meta, sample, window))
         finally:
             await reads.stop()
     if reads.cleanup_failed:
         lines.append("未能确认 B 的查询已取消，详情见本地诊断。")
+    if detailed and row.get("maintenance_active"):
+        lines.append("维护任务进行中")
     return "\n".join(lines)
 
 

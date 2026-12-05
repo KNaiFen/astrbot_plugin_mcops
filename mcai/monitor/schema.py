@@ -1,6 +1,6 @@
-"""Schema definitions shared by the runtime and the offline upgrade."""
+"""Trend database schema definitions."""
 
-SCHEMA_VERSION = 8
+SCHEMA_VERSION = 9
 
 SERVERS_SCHEMA = """
     CREATE TABLE IF NOT EXISTS servers (
@@ -43,5 +43,38 @@ SERVER_INDEX_STATEMENTS = (
     CREATE UNIQUE INDEX IF NOT EXISTS idx_servers_active_scope_managed
     ON servers(scope_id, managed_instance)
     WHERE deleted_time IS NULL AND managed_instance IS NOT NULL
+    """,
+)
+
+PERF_POINTS_SCHEMA = """
+    CREATE TABLE IF NOT EXISTS perf_points (
+        scope_id TEXT NOT NULL,
+        server_id INTEGER NOT NULL,
+        bucket_start INTEGER NOT NULL,
+        bucket_minutes INTEGER NOT NULL CHECK (bucket_minutes IN (1, 5, 10, 15, 30, 60)),
+        sum_tps REAL NOT NULL CHECK (sum_tps >= 0),
+        min_tps_10s REAL NOT NULL CHECK (min_tps_10s >= 0),
+        sum_mspt REAL NOT NULL CHECK (sum_mspt >= 0),
+        max_mspt_10s REAL NOT NULL CHECK (max_mspt_10s >= 0),
+        max_mspt_tick REAL NOT NULL CHECK (max_mspt_tick >= 0),
+        slow_ticks REAL NOT NULL DEFAULT 0 CHECK (slow_ticks >= 0),
+        sum_loaded_chunks REAL NOT NULL CHECK (sum_loaded_chunks >= 0),
+        max_loaded_chunks INTEGER NOT NULL CHECK (max_loaded_chunks >= 0),
+        max_forced_chunks INTEGER NOT NULL CHECK (max_forced_chunks >= 0),
+        sum_heap_used_bytes REAL NOT NULL CHECK (sum_heap_used_bytes >= 0),
+        max_heap_used_bytes INTEGER NOT NULL CHECK (max_heap_used_bytes >= 0),
+        heap_max_bytes INTEGER CHECK (heap_max_bytes IS NULL OR heap_max_bytes >= 0),
+        weight_minutes INTEGER NOT NULL DEFAULT 1 CHECK (weight_minutes > 0),
+        sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
+        PRIMARY KEY (scope_id, server_id, bucket_start, bucket_minutes),
+        FOREIGN KEY (scope_id, server_id)
+            REFERENCES servers(scope_id, server_id) ON DELETE CASCADE
+    ) WITHOUT ROWID
+"""
+
+PERF_INDEX_STATEMENTS = (
+    """
+    CREATE INDEX IF NOT EXISTS idx_perf_rollup
+    ON perf_points(bucket_minutes, bucket_start, scope_id, server_id)
     """,
 )

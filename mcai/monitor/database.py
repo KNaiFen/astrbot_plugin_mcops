@@ -12,9 +12,16 @@ from typing import Any
 import aiosqlite
 
 from .formatters import normalize_server_name
-from .schema import SCHEMA_VERSION, SERVER_INDEX_STATEMENTS, SERVERS_SCHEMA
+from .schema import (
+    PERF_INDEX_STATEMENTS,
+    PERF_POINTS_SCHEMA,
+    SCHEMA_VERSION,
+    SERVER_INDEX_STATEMENTS,
+    SERVERS_SCHEMA,
+)
 from .server_address import ensure_public_endpoint, parse_server_address
 from .server_target import normalize_instance_id
+from .status_provider import ServerPerfSample
 
 logger = logging.getLogger(__name__)
 
@@ -101,6 +108,37 @@ _TREND_INDEX_STATEMENTS = (
     """,
 )
 
+_PERF_AVERAGES = {
+    "sum_tps": "tps_mean",
+    "sum_mspt": "mspt_mean",
+    "slow_ticks": "slow_ticks",
+    "sum_loaded_chunks": "loaded_chunks_mean",
+    "sum_heap_used_bytes": "heap_used_bytes_mean",
+}
+_PERF_EXTREMES = {
+    "min_tps_10s": ("MIN", "tps_min_10s"),
+    "max_mspt_10s": ("MAX", "mspt_max_10s"),
+    "max_mspt_tick": ("MAX", "mspt_max_tick"),
+    "max_loaded_chunks": ("MAX", "loaded_chunks_max"),
+    "max_forced_chunks": ("MAX", "forced_chunks_max"),
+    "max_heap_used_bytes": ("MAX", "heap_used_bytes_max"),
+}
+_PERF_COLUMNS = ", ".join((*_PERF_AVERAGES, *_PERF_EXTREMES, "heap_max_bytes"))
+_PERF_MERGE_EXTREMES = (
+    ", ".join(
+        f"{col} = {operation}(perf_points.{col}, excluded.{col})"
+        for col, (operation, _) in _PERF_EXTREMES.items()
+    )
+    + """,
+    heap_max_bytes = CASE
+        WHEN perf_points.heap_max_bytes IS NULL THEN excluded.heap_max_bytes
+        WHEN excluded.heap_max_bytes IS NULL THEN perf_points.heap_max_bytes
+        ELSE MAX(perf_points.heap_max_bytes, excluded.heap_max_bytes)
+    END,
+    sample_count = perf_points.sample_count + excluded.sample_count
+"""
+)
+
 
 class AmbiguousPurgeTargetError(ValueError):
     """按名称彻底删除时命中多个已删除服务器。"""
@@ -128,6 +166,26 @@ class TrendPoint:
     active_minutes: float | None = None
     weight_minutes: int | None = None
     stats_complete: bool = True
+
+
+@dataclass(frozen=True)
+class PerfPoint:
+    timestamp: int
+    resolution_minutes: int
+    weight_minutes: int
+    sample_count: int
+    tps_mean: float
+    tps_min_10s: float
+    mspt_mean: float
+    mspt_max_10s: float
+    mspt_max_tick: float
+    slow_ticks: float
+    loaded_chunks_mean: float
+    loaded_chunks_max: int
+    forced_chunks_max: int
+    heap_used_bytes_mean: float
+    heap_used_bytes_max: int
+    heap_max_bytes: int | None
 
 
 @dataclass(frozen=True)
@@ -233,20 +291,19 @@ class TrendDatabase:
                 row = await cursor.fetchone()
                 if row is not None:
                     version = int(row[0])
-            if (
-                user_version < SCHEMA_VERSION
-                or version is not None
-                and version < SCHEMA_VERSION
-            ):
-                raise ValueError(
-                    f"趋势数据库版本过旧（schema={version}, user_version={user_version}），"
-                    "请先运行离线迁移脚本 scripts/migrate_mcgetter_db.py"
+            if user_version == version == 8:
+                for statement in (PERF_POINTS_SCHEMA, *PERF_INDEX_STATEMENTS):
+                    await connection.execute(statement)
+                await connection.execute(
+                    "UPDATE meta SET value = ? WHERE key = 'schema_version'",
+                    (str(SCHEMA_VERSION),),
                 )
-            if (
-                version != SCHEMA_VERSION
-                or user_version != SCHEMA_VERSION
-                or "meta" not in tables
-            ):
+                await connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+            elif user_version < 8 or version is not None and version < 8:
+                raise ValueError(
+                    f"不支持过旧的趋势数据库版本（schema={version}, user_version={user_version}）"
+                )
+            elif version != SCHEMA_VERSION or user_version != SCHEMA_VERSION:
                 raise ValueError(
                     f"不支持的趋势数据库版本：schema={version}, user_version={user_version}"
                 )
@@ -255,6 +312,8 @@ class TrendDatabase:
                 *_CORE_SCHEMA_STATEMENTS,
                 *SERVER_INDEX_STATEMENTS,
                 *_TREND_INDEX_STATEMENTS,
+                PERF_POINTS_SCHEMA,
+                *PERF_INDEX_STATEMENTS,
             ):
                 await connection.execute(statement)
             await connection.execute(
@@ -954,11 +1013,12 @@ class TrendDatabase:
         *,
         timestamp: int | None = None,
         expected_source: SampleSource | None = None,
+        perf: ServerPerfSample | None = None,
     ) -> SampleWrite:
         if online_count < 0:
             raise ValueError("在线人数不能为负数")
         return await self._record_result(
-            scope_id, server_id, online_count, timestamp, expected_source
+            scope_id, server_id, online_count, timestamp, expected_source, perf
         )
 
     async def record_failure(
@@ -974,7 +1034,7 @@ class TrendDatabase:
         )
 
     async def _record_result(
-        self, scope_id, server_id, online_count, timestamp, expected_source
+        self, scope_id, server_id, online_count, timestamp, expected_source, perf=None
     ):
         timestamp = int(time.time()) if timestamp is None else timestamp
         async with self._transaction() as connection:
@@ -1024,6 +1084,35 @@ class TrendDatabase:
                     timestamp=timestamp,
                     count=online_count,
                 )
+                if perf is not None:
+                    averages = ", ".join(
+                        f"{col} = perf_points.{col} + (excluded.{col} - perf_points.{col})"
+                        " / (perf_points.sample_count + 1)"
+                        for col in _PERF_AVERAGES
+                    )
+                    await connection.execute(
+                        f"""
+                        INSERT INTO perf_points(
+                            scope_id, server_id, bucket_start, bucket_minutes, {_PERF_COLUMNS}
+                        ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(scope_id, server_id, bucket_start, bucket_minutes)
+                        DO UPDATE SET {averages}, weight_minutes = 1, {_PERF_MERGE_EXTREMES}
+                        """,
+                        (
+                            scope_id,
+                            server_id,
+                            bucket_start(timestamp, ONE_MINUTE),
+                            *(
+                                getattr(perf, field)
+                                for field in _PERF_AVERAGES.values()
+                            ),
+                            *(
+                                getattr(perf, field)
+                                for _, field in _PERF_EXTREMES.values()
+                            ),
+                            perf.heap_max_bytes,
+                        ),
+                    )
             return SampleWrite(True)
 
     async def compact(self) -> dict[str, dict[str, int]]:
@@ -1149,6 +1238,60 @@ class TrendDatabase:
             """,
             (*source_minutes, before),
         )
+        sums = ", ".join(f"SUM({col}) AS {col}" for col in _PERF_AVERAGES)
+        extremes = ", ".join(
+            f"{operation}({col}) AS {col}"
+            for col, (operation, _) in _PERF_EXTREMES.items()
+        )
+        scaled = ", ".join(
+            f"{col} * (MIN(target_minutes, weight_minutes) * 1.0 / weight_minutes)"
+            for col in _PERF_AVERAGES
+        )
+        merged = ", ".join(
+            f"{col} = (perf_points.{col} + excluded.{col})"
+            " * (MIN(perf_points.bucket_minutes, perf_points.weight_minutes + excluded.weight_minutes)"
+            " * 1.0 / (perf_points.weight_minutes + excluded.weight_minutes))"
+            for col in _PERF_AVERAGES
+        )
+        await connection.execute(
+            f"""
+            INSERT INTO perf_points(
+                scope_id, server_id, bucket_start, bucket_minutes,
+                {_PERF_COLUMNS}, weight_minutes, sample_count
+            )
+            SELECT scope_id, server_id, target_start, target_minutes,
+                {scaled}, {", ".join(_PERF_EXTREMES)}, heap_max_bytes,
+                MIN(target_minutes, weight_minutes), sample_count
+            FROM (
+                SELECT scope_id, server_id,
+                    bucket_start - ((bucket_start % ? + ?) % ?) AS target_start,
+                    ? AS target_minutes, {sums}, {extremes},
+                    MAX(heap_max_bytes) AS heap_max_bytes,
+                    SUM(weight_minutes) AS weight_minutes, SUM(sample_count) AS sample_count
+                FROM perf_points
+                WHERE bucket_minutes IN ({placeholders}) AND bucket_start < ?
+                GROUP BY scope_id, server_id, target_start
+            )
+            WHERE true
+            ON CONFLICT(scope_id, server_id, bucket_start, bucket_minutes)
+            DO UPDATE SET {merged}, {_PERF_MERGE_EXTREMES},
+                weight_minutes = MIN(
+                    perf_points.bucket_minutes, perf_points.weight_minutes + excluded.weight_minutes
+                )
+            """,
+            (
+                target_seconds,
+                target_seconds,
+                target_seconds,
+                target_minutes,
+                *source_minutes,
+                before,
+            ),
+        )
+        await connection.execute(
+            f"DELETE FROM perf_points WHERE bucket_minutes IN ({placeholders}) AND bucket_start < ?",
+            (*source_minutes, before),
+        )
 
     async def rollup(self, *, now: int | None = None) -> None:
         timestamp = int(now if now is not None else time.time())
@@ -1196,6 +1339,31 @@ class TrendDatabase:
             )
             row = await cursor.fetchone()
         return row["value"] if row is not None else None
+
+    async def get_perf_points(
+        self, scope_id: str, server_id: int | str, start_time: int, end_time: int
+    ) -> list[PerfPoint]:
+        averages = ", ".join(
+            f"{col} / weight_minutes AS {field}"
+            for col, field in _PERF_AVERAGES.items()
+            if col != "slow_ticks"
+        )
+        extremes = ", ".join(
+            f"{col} AS {field}" for col, (_, field) in _PERF_EXTREMES.items()
+        )
+        async with self._db_lock:
+            cursor = await self.connection.execute(
+                f"""
+                SELECT bucket_start AS timestamp, bucket_minutes AS resolution_minutes,
+                    weight_minutes, sample_count, {averages}, slow_ticks, {extremes},
+                    heap_max_bytes
+                FROM perf_points
+                WHERE scope_id = ? AND server_id = ? AND bucket_start BETWEEN ? AND ?
+                ORDER BY bucket_start, bucket_minutes
+                """,
+                (scope_id, int(server_id), start_time, end_time),
+            )
+            return [PerfPoint(**row) for row in await cursor.fetchall()]
 
     async def get_trend_points(
         self,

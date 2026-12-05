@@ -119,7 +119,7 @@ NBT 节点太大时，查询返回截断预览、字节数或其下界，以及�
 
 区域扫描对 `entities/block_entities/blocks` 的 `list` 默认冻结完整目标，计数模式加 `--capture-targets` 才冻结。列表最多显示 10,000 行；若用 `--no-capture-targets` 关闭冻结，达到上限时提前结束并标明结果不完整。原后台目录内的 `targets.json` 保存精确文件、坐标／NBT路径与标签SHA-256，`manifest.json` 保存数量、文件范围和样本。摘要的 `target_fingerprint` 是目标清单内容哈希，后续提案以原 `job_id` 作为 `scan_job_id`、该指纹作为 `manifest_sha256`；不要计算 `manifest.json` 文件哈希替代。分页只限制展示，实际清理消费完整清单。
 
-只有同实例、同目录已完成且非 `partial` 的清单可用于 `region_prune/nbt_prune`。提案还须明确删除／设置完整对象或 `relative_path` 字段；执行会复核冻结对象旧值。`region_prune by_filter`另可在停服后按明确范围筛选，必须声明匹配上限；具体字段与备份边界见[扫描与冻结清理](../design/integrations.md#跨文件扫描与冻结清理)。
+只有同实例、同目录已完成且非 `partial` 的清单可用于 `region_prune/nbt_prune`。提案还须明确删除／设置完整对象或 `relative_path` 字段；执行会复核冻结对象旧值。`region_prune by_filter`另可在停服后按明确范围筛选，必须声明匹配上限；具体字段与备份边界见扫描与冻结清理。
 
 ## 批量方块预览
 
@@ -129,7 +129,7 @@ NBT 节点太大时，查询返回截断预览、字节数或其下界，以及�
 {"argv":["region-blocks","preview-batch","--dimension","minecraft:overworld","--changes","[{\"block_x\":1,\"block_y\":64,\"block_z\":1,\"expected\":\"{Name:\\\"minecraft:stone\\\"}\",\"state\":\"{Name:\\\"minecraft:air\\\"}\"}]"]}
 ```
 
-也可用 `--path world/region/r.0.0.mca` 固定一份区域文件；自动定位时按实际区域与区块分组，重复坐标拒绝。预览不落盘，实际修改通过 `mc_propose` 的 `block_batch`。类型变化且存在方块实体时，每项须用 `remove_block_entity` 提交完整旧SNBT。标准Anvil `Blocks/Data/Add`支持0–4095数字ID与0–15元数据；未知扩展数组仍拒绝方块写入，MCR列式方块仍只读，详见[方块边界](../design/integrations.md#方块坐标与状态)。
+也可用 `--path world/region/r.0.0.mca` 固定一份区域文件；自动定位时按实际区域与区块分组，重复坐标拒绝。预览不落盘，实际修改通过 `mc_propose` 的 `block_batch`。类型变化且存在方块实体时，每项须用 `remove_block_entity` 提交完整旧SNBT。标准Anvil `Blocks/Data/Add`支持0–4095数字ID与0–15元数据；未知扩展数组仍拒绝方块写入，MCR列式方块仍只读，详见方块边界。
 
 ## 结果与后续操作
 

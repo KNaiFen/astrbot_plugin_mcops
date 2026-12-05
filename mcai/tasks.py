@@ -260,6 +260,7 @@ LEGACY_AI_COMMANDS = {f"mc{command}": command for command in AI_COMMANDS}
 MC_COMMANDS = frozenset(
     {
         "mc",
+        "mcinfo",
         "mclist",
         "mcdata",
         "mcget",

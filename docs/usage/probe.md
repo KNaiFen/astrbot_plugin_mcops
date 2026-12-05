@@ -1,10 +1,10 @@
 # MCAI Probe 服务端诊断
 
-[使用索引](README.md) · [指标与协议](../design/probe.md)
+[使用索引](README.md)
 
 MCAI Probe 只安装在服务端，让 AI 获取当前玩家位置、全服与维度指标、已加载对象数量和短时实体热点。客户端不需要安装，也不新增端口或密钥。
 
-Probe 0.8.0 提供在线玩家、区块加载／tick 状态、对象计时、慢 tick 筛选及直接强加载汇总。直接 ticket 与传播后的有效加载等级分别解释。NeoForge 能核对控制器、所有者及实际注册模组时才显示对应字段。旧 JAR 保留原有能力。调用模组定向查询、已加载方块普查等可选功能前，先看 `mc_status` 返回的 `probe.capabilities`；不支持时，工具错误会列出当前已上报的能力。
+Probe 0.9.0 提供在线玩家、区块加载／tick 状态、对象计时、慢 tick 筛选及直接强加载汇总。直接 ticket 与传播后的有效加载等级分别解释。NeoForge 能核对控制器、所有者及实际注册模组时才显示对应字段。旧 JAR 保留原有能力。调用模组定向查询、已加载方块普查等可选功能前，先看 `mc_status` 返回的 `probe.capabilities`；不支持时，工具错误会列出当前已上报的能力。
 
 安装兼容 Probe 后，`mc_verify`的启动就绪检查会自动确认服务端主线程能够处理本次请求；即使Java仍在、日志曾出现Done，主线程未响应也不会通过。未安装Probe时只报告日志就绪。已安装旧Probe但缺少响应能力时需配套更新，不能把旧日志或上次进程的能力文件当成本次响应。检查不设置TPS／MSPT性能基线。
 
@@ -14,20 +14,20 @@ Probe 0.8.0 提供在线玩家、区块加载／tick 状态、对象计时、慢
 
 | Minecraft | 加载器 | 文件 | Java |
 |---|---|---|---|
-| 1.7.10 | Forge 10.13.4.1614 + lwjgl3ify 3.1.0 + UniMixins 0.3.2 | `mcai-probe-1.7.10-forge-0.8.0.jar` | 17／21 |
-| 1.16.5 | Forge 36.2.39+（36.x） | `mcai-probe-1.16.5-forge-0.8.0.jar` | 8 |
-| 1.19.2 | Forge 43.x | `mcai-probe-1.19.2-forge-0.8.0.jar` | 17 |
-| 1.20.1 | Forge 47.x | `mcai-probe-1.20.1-forge-0.8.0.jar` | 17 |
-| 1.20.1 | Fabric | `mcai-probe-1.20.1-fabric-0.8.0.jar` | 17 |
-| 1.21.1 | Forge 52.x | `mcai-probe-1.21.1-forge-0.8.0.jar` | 21 |
-| 1.21.1 | Fabric | `mcai-probe-1.21.1-fabric-0.8.0.jar` | 21 |
-| 1.21.1 | NeoForge 21.1.247+（21.1.x） | `mcai-probe-1.21.1-neoforge-0.8.0.jar` | 21 |
+| 1.7.10 | Forge 10.13.4.1614 + lwjgl3ify 3.1.0 + UniMixins 0.3.2 | `mcai-probe-1.7.10-forge-0.9.0.jar` | 17／21 |
+| 1.16.5 | Forge 36.2.39+（36.x） | `mcai-probe-1.16.5-forge-0.9.0.jar` | 8 |
+| 1.19.2 | Forge 43.x | `mcai-probe-1.19.2-forge-0.9.0.jar` | 17 |
+| 1.20.1 | Forge 47.x | `mcai-probe-1.20.1-forge-0.9.0.jar` | 17 |
+| 1.20.1 | Fabric | `mcai-probe-1.20.1-fabric-0.9.0.jar` | 17 |
+| 1.21.1 | Forge 52.x | `mcai-probe-1.21.1-forge-0.9.0.jar` | 21 |
+| 1.21.1 | Fabric | `mcai-probe-1.21.1-fabric-0.9.0.jar` | 21 |
+| 1.21.1 | NeoForge 21.1.247+（21.1.x） | `mcai-probe-1.21.1-neoforge-0.9.0.jar` | 21 |
 
-B 包的 `probe/` 目录提供 Probe 0.8.0 的八个目标；Probe 有更新必推版本号，已安装的 0.8.0 版本一致时无需重复替换。更换旧构建时正常停服，移走旧 Probe 后放入对应的新 JAR，再启动；A、B 须配套更新，Probe 协议 1 按能力声明扩展。Forge 版不依赖 Fabric API；Fabric 版需要对应版本的 Fabric API 和 Loader 0.16.14+。Forge 包含 MixinExtras，NeoForge 使用加载器自带的 MixinExtras；不要安装 `sources` 源码包。Forge、NeoForge 和 Fabric 版本按表中加载器分别选择。NeoForge 按 21.1.247 基线构建并验证，其他 NeoForge 21.1.x 仅声明兼容范围。1.7.10 当前基线是标准 Forge + lwjgl3ify + UniMixins；GTNH 2.6.1 有隔离服验证记录，其他组合须按实际环境验证。
+B 包的 `probe/` 目录提供 Probe 0.9.0 的八个目标；Probe 有更新必推版本号，已安装的 0.9.0 版本一致时无需重复替换。更换旧构建时正常停服，移走旧 Probe 后放入对应的新 JAR，再启动；A、B 须配套更新，Probe 协议 1 按能力声明扩展。Forge 版不依赖 Fabric API；Fabric 版需要对应版本的 Fabric API 和 Loader 0.16.14+。Forge 包含 MixinExtras，NeoForge 使用加载器自带的 MixinExtras；不要安装 `sources` 源码包。Forge、NeoForge 和 Fabric 版本按表中加载器分别选择。NeoForge 按 21.1.247 基线构建并验证，其他 NeoForge 21.1.x 仅声明兼容范围。1.7.10 当前基线是标准 Forge + lwjgl3ify + UniMixins；GTNH 2.6.1 有隔离服验证记录，其他组合须按实际环境验证。
 
 1.16.5 目标要求 Forge 36.2.39 或更高的 36.x，已验证标准 Forge 36.2.39 与 CatServer `1.16.5-1d8d6313`（Forge 36.2.39／Java 11.0.21）。混合端验证仅覆盖上述版本的隔离Probe／spark环境，其他插件及整合包组合需另测。
 
-B 配置的实例目录应与 BAT 启动 Java 时的工作目录一致。MOD 在工作目录生成 `.mcai-probe/`，B 自动发现，无额外配置。启动日志显示 `MCAI Probe 0.8.0 ready` 后即可使用。
+B 配置的实例目录应与 BAT 启动 Java 时的工作目录一致。MOD 在工作目录生成 `.mcai-probe/`，B 自动发现，无额外配置。启动日志显示 `MCAI Probe 0.9.0 ready` 后即可使用。
 
 ## 使用
 
@@ -35,7 +35,9 @@ Probe 从 0.7.0 起提供 `request_watch` 能力。支持该能力的 B 会通�
 
 已绑定托管服的[在线人数趋势和玩家通知](operations.md#mc-服务器监控与趋势)也使用 `request_watch`；旧 Probe 仍可用于原有诊断，但后台监控不会通过控制台回退采样。
 
-Probe 0.8.0 增加 `command` 能力。群管理员的 `/mccmd` 和已批准的定时重启公告，在当前 Java 进程支持该能力及 `request_watch` 时，通过本地 UTF-8 收件箱执行。同步回执直接返回给管理员；静默命令可附带短时间内的控制台新增输出。缺少能力时沿用托管控制台；投递后未收到可靠结果时，请核对原操作编号或控制台。AI 诊断工具仍为只读。
+Probe 0.9.0 让 `/mcinfo` 一次取得近 10 秒和近 60 秒数据。Probe 心跳同时提供最近一分钟的平均 TPS/MSPT、10 秒槽最低 TPS 和最高平均 MSPT、最大单拍耗时，以及区块和 JVM 堆内存。启动不足 5 秒时暂不提供分钟摘要。
+
+Probe 从 0.8.0 起提供 `command` 能力。群管理员的 `/mccmd` 和已批准的定时重启公告，在当前 Java 进程支持该能力及 `request_watch` 时，通过本地 UTF-8 收件箱执行。同步回执直接返回给管理员；静默命令可附带短时间内的控制台新增输出。缺少能力时沿用托管控制台；投递后未收到可靠结果时，请核对原操作编号或控制台。AI 诊断工具仍为只读。
 
 ### 临时模拟玩家
 
@@ -82,7 +84,7 @@ AI可依次查询玩家位置、比较维度耗时、普查附近实体，再进
 
 spark模式先用`profiler info`确认空闲，再使用已安装spark的限时本地保存功能，B保留原始`.sparkprofile`及线程、热点方法和主要调用路径摘要。已有前台或后台采样时返回占用并保留原采样，可使用既有结果或Probe计时；15秒内未确认空闲则明确失败，不启动采样。采样权重与Probe实测对象耗时分别解释；未知方法来源保持未知。取消后立即停止等待，已开始的spark按原时限自然结束，期间仍占用采样位置；不会发送全局stop／cancel。内部取证的轮询、取消及可自行处理的失败留本地；用户明确要求的诊断会返回必要结果或中断原因。
 
-隔离Forge1.19.2使用的spark1.10.37存在Java引擎慢tick导出缺陷：能确认采样结束，却可能没有本地报告。此时任务明确失败并保留回执，后续诊断可使用默认采样及≥100ms事件线索；不会把缺少报告解释为没有热点。各版本的实际验证边界见[开发记录](../development/probe.md)。
+隔离Forge1.19.2使用的spark1.10.37存在Java引擎慢tick导出缺陷：能确认采样结束，却可能没有本地报告。此时任务明确失败并保留回执，后续诊断可使用默认采样及≥100ms事件线索；不会把缺少报告解释为没有热点。各版本的实际验证边界见开发记录。
 
 NBT保持单对象、按指定路径读取。大对象同步保存耗时单独展示；每请求SNBT最多1MiB，超限字段整项省略并标记部分结果，可沿更具体路径继续查询。
 
