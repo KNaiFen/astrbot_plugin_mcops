@@ -14,7 +14,7 @@ from pathlib import Path
 import aiohttp
 from astrbot.api import AstrBotConfig
 from astrbot.api.event import AstrMessageEvent, MessageChain, filter
-from astrbot.api.message_components import At, Image, Node, Nodes, Plain, Reply
+from astrbot.api.message_components import At, File, Image, Node, Nodes, Plain, Reply
 from astrbot.api.star import Context, Star
 from astrbot.core.utils.astrbot_path import get_astrbot_data_path
 
@@ -121,6 +121,7 @@ LEGACY_MCAI_MOVED = {
 HELP_ALIASES = frozenset({"mchelp"})
 GROUP_MESSAGE_PART_LIMIT = 1800
 DEFAULT_GROUP_FORWARD_THRESHOLD = 400
+DEFAULT_COMMAND_DEBOUNCE_SECONDS = 10
 MAX_INCIDENT_NOTIFY_AGE = 1800
 MAX_INCIDENT_BATCH_LINES = 8
 ACK_EMOJI_ID = "476"
@@ -176,6 +177,30 @@ def canonical_command(name: str) -> str:
     if name in HELP_ALIASES:
         return "aihelp"
     return name
+
+
+def command_fingerprint(text, parts=()):
+    def media(part):
+        # File.file may resolve or download the file; the fingerprint only reads metadata.
+        if isinstance(part, File):
+            return ("file", part.name, part.url, part.file_)
+        if isinstance(part, Image):
+            return ("image", part.url, part.file)
+
+    features = []
+    for part in parts:
+        if isinstance(part, Reply):
+            features.append(
+                (
+                    "reply",
+                    str(part.id or ""),
+                    (part.message_str or "").strip(),
+                    tuple(item for child in part.chain or () if (item := media(child))),
+                )
+            )
+        elif item := media(part):
+            features.append(item)
+    return (text.replace("\r\n", "\n").replace("\r", "\n"), tuple(features))
 
 
 def parse_mccmd(raw_text: str) -> tuple[str, str]:
@@ -579,6 +604,7 @@ class MCAI(Star):
         self.incident_worker = asyncio.create_task(self.deliver_incidents())
         self.ask_workers = {}
         self.ask_recent = {}
+        self.command_recent = {}
         self.ack_workers = set()
 
         # Providers are loaded after plugins during a cold start, but already
@@ -1455,6 +1481,25 @@ class MCAI(Star):
             return False
         return True
 
+    def _command_window_stamp(self):
+        window = self.config.get(
+            "command_debounce_seconds", DEFAULT_COMMAND_DEBOUNCE_SECONDS
+        )
+        if window <= 0:
+            self.command_recent.clear()
+            return None
+        now = time.monotonic()
+        self.command_recent = {
+            key: stamp
+            for key, stamp in self.command_recent.items()
+            if now - stamp < window
+        }
+        return now
+
+    def _stop_debounced(self, event, trace):
+        event.stop_event()
+        trace_event(self.store, "command_result", **trace, status="debounced")
+
     @filter.command(
         "aihelp",
         alias=(ALL_COMMANDS - {"aihelp"}),
@@ -1462,9 +1507,6 @@ class MCAI(Star):
     )
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE, priority=100)
     async def commands(self, event: AstrMessageEvent):
-        # A live install with no configured providers still needs its outbox
-        # and must report configuration errors when a command arrives.
-        await self.tasks.start()
         raw_text = event.get_message_str()
         text = raw_text.strip()
         if not text:
@@ -1498,6 +1540,28 @@ class MCAI(Star):
         trace_event(self.store, "plugin_command", **trace)
         if not self._group_allowed(event, group, trace):
             return
+        reserved_key = None
+        stamp = self._command_window_stamp()
+        if stamp is not None:
+            scope = (event.get_platform_id(), group)
+            fp = command_fingerprint(
+                text.removeprefix("/"),
+                event.get_messages() if command in ("ainew", "airun", "aisay") else (),
+            )
+            shared_key = (scope, "shared", fp)
+            denied_key = (scope, "denied", fp)
+            sender_key = (scope, "sender", sender, fp)
+            keys = (shared_key,) if is_admin else (shared_key, denied_key, sender_key)
+            if any(key in self.command_recent for key in keys):
+                self._stop_debounced(event, trace)
+                return
+            if is_admin:
+                reserved_key = shared_key
+            elif command == "aiask" and self.config.get("allow_member_ask", False):
+                reserved_key = sender_key
+            else:
+                reserved_key = denied_key
+            self.command_recent[reserved_key] = stamp
         status = "handled"
         send = event.send
         onebot = event.get_platform_name() == "aiocqhttp"
@@ -1570,6 +1634,8 @@ class MCAI(Star):
             return event.plain_result(combined)
 
         try:
+            # Start the outbox even on installs without providers, after admitting the command.
+            await self.tasks.start()
             if command not in MEMBER_COMMANDS:
                 if not is_admin:
                     status = "rejected"
@@ -2170,6 +2236,17 @@ class MCAI(Star):
             trace["error"] = f"{type(exc).__name__}: {exc}"
             raise
         finally:
+            if (
+                not is_admin
+                and status == "handled"
+                and reserved_key is not None
+                and self.command_recent.get(reserved_key) == stamp
+            ):
+                # An older command finishing late must not replace a newer reservation.
+                self.command_recent[shared_key] = max(
+                    stamp, self.command_recent.get(shared_key, stamp)
+                )
+                del self.command_recent[reserved_key]
             trace_event(self.store, "command_result", **trace, status=status)
             if status != "failed":
                 # yield 的回复先经过发送阶段，再终止后续处理。
@@ -2198,6 +2275,13 @@ class MCAI(Star):
         trace_event(self.store, "plugin_command", **trace)
         if not self._group_allowed(event, group, trace):
             return
+        stamp = self._command_window_stamp()
+        if stamp is not None:
+            key = ((event.get_platform_id(), group), "typo", command_fingerprint(text))
+            if key in self.command_recent:
+                self._stop_debounced(event, trace)
+                return
+            self.command_recent[key] = stamp
         try:
             formatted = space_commands(hint)
             trace_event(

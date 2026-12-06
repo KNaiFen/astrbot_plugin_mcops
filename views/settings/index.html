@@ -244,6 +244,8 @@
               <label>群成员问答冷却秒数<input type="number" name="member_ask_cooldown_seconds" min="0" step="1" value="300"></label>
               <label>只读问答最多模型步数<input type="number" name="ask_max_steps" min="1" max="200" step="1" value="10" required></label>
               <label>只读问答超时秒数<input type="number" name="ask_timeout_seconds" min="1" step="1" value="180" required></label>
+              <label>群命令防抖秒数<input type="number" name="command_debounce_seconds" min="0" step="1" value="10" required></label>
+              <p class="hint">默认 10 秒。同群相同内容的命令在这段时间内只受理一次，重复消息不回复。填 0 可关闭。</p>
               <label>QQ 长回复合集门槛（字符数）<input type="number" name="group_forward_threshold" min="1" step="1" required></label>
               <p class="hint">默认 400。单条回复超过此值时发成一张合集卡片。</p>
             </div>

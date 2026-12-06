@@ -1444,10 +1444,11 @@ class Settings:
                     "model_failure_pause_minutes",
                     "backup_cooldown_minutes",
                     "member_ask_cooldown_seconds",
+                    "command_debounce_seconds",
                 )
             ):
                 raise ValueError(
-                    "单任务 token 上限、自动暂停分钟数、备用冷却分钟数及问答冷却秒数不能小于 0"
+                    "单任务 token 上限、自动暂停分钟数、备用冷却分钟数、问答冷却秒数及命令防抖秒数不能小于 0"
                 )
             if "model_prices" in fields:
                 parse_prices(fields["model_prices"])
@@ -1691,6 +1692,7 @@ class Settings:
                 "task_max_wakeup_minutes": 1440,
                 "task_max_auto_wakeups": 6,
                 "host_offline_route": "",
+                "command_debounce_seconds": 10,
                 "backup_provider_id": "",
                 "fast_reasoning_effort": "",
                 "backup_reasoning_effort": "",

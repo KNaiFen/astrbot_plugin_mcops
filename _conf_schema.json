@@ -71,6 +71,7 @@
   "group_ids": {"description": "允许使用的群号（留空允许所有群）", "type": "list", "default": []},
   "allow_member_ask": {"description": "允许群成员使用 /aiask（默认仅管理员）", "type": "bool", "default": false},
   "member_ask_cooldown_seconds": {"description": "群成员 /aiask 冷却秒数（0 不冷却）", "type": "int", "default": 300},
+  "command_debounce_seconds": {"description": "同群相同内容命令的防抖秒数（0 关闭；窗口内重复消息自动忽略不响应）", "type": "int", "default": 10},
   "ask_max_steps": {"description": "只读问答 /aiask 最多模型步骤", "type": "int", "default": 10},
   "ask_timeout_seconds": {"description": "只读问答 /aiask 超时秒数", "type": "int", "default": 180},
   "incident_routes": {"description": "故障通知：实例=平台ID:GroupMessage:群号（* 为默认通配，精确实例优先；留空不发）", "type": "list", "default": []},
