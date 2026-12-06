@@ -28,10 +28,10 @@ MCOps 由三部分组成，可以装在同一台 Windows 电脑上，也可以�
 
 ## 下载与环境要求
 
-当前版本为 **0.25.1**，A、B 和托管窗口请保持同一版本（协议 `mcai-9`）。见 [0.25.1 下载与校验和](https://github.com/KNaiFen/astrbot_plugin_mcops/releases/tag/v0.25.1)及[更新日志](docs/usage/releases.md)。
+当前版本为 **0.25.2**，A、B 和托管窗口请保持同一版本（协议 `mcai-9`）。见 [0.25.2 下载与校验和](https://github.com/KNaiFen/astrbot_plugin_mcops/releases/tag/v0.25.2)及[更新日志](docs/usage/releases.md)。
 
 - **A 插件包**：`astrbot_plugin_mcops.zip`（也可以直接在 AstrBot 插件页填仓库地址安装）
-- **B 主机包**：`mcai_windows_host-<版本>.zip`（里面自带可选的服内诊断探针 Probe 0.9.0；B 端 CLI 与包名保持 `mcai` 兼容）
+- **B 主机包**：`mcai_windows_host-<版本>.zip`（里面自带可选的服内诊断探针 Probe 0.9.1；B 端 CLI 与包名保持 `mcai` 兼容）
 
 **你需要提前准备（仅支持 Windows 10 1809+ / Windows 11）：**
 

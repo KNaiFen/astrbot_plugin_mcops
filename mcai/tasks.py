@@ -1658,7 +1658,7 @@ class Tasks:
                 command=cleaned,
             )
             try:
-                async with asyncio.timeout(12):
+                async with asyncio.timeout(16):
                     result = await self.client.request(
                         "POST",
                         path,

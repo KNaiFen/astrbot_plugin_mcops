@@ -1715,6 +1715,8 @@ class MCAI(Star):
                     )
                     if truncated := result["truncated_lines"]:
                         text += f"\n… 还有 {truncated} 行未显示，可在设置页或任务中查看完整控制台。"
+                    elif result.get("output_truncated"):
+                        text += "\n… 输出较长，已仅截取部分内容，可在设置页或任务中查看完整控制台。"
                 elif via_probe:
                     text += "命令已通过 Probe 执行，等待期间控制台无新增输出。"
                 else:

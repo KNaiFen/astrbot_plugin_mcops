@@ -34,7 +34,6 @@ FIFTEEN_MINUTES = 15
 THIRTY_MINUTES = 30
 SIXTY_MINUTES = 60
 DAY_SECONDS = 24 * 60 * 60
-TWO_DAYS_SECONDS = 2 * DAY_SECONDS
 WEEK_SECONDS = 7 * DAY_SECONDS
 MONTH_SECONDS = 30 * DAY_SECONDS
 SHANGHAI_OFFSET_SECONDS = 8 * 60 * 60
@@ -206,17 +205,6 @@ class SampleWrite:
 def bucket_start(timestamp: int, minutes: int) -> int:
     seconds = minutes * 60
     return int(timestamp // seconds * seconds)
-
-
-def resolution_for_timestamp(timestamp: int, now: int) -> int:
-    age = max(0, now - timestamp)
-    if age < TWO_DAYS_SECONDS:
-        return ONE_MINUTE
-    if age < WEEK_SECONDS:
-        return FIVE_MINUTES
-    if age < MONTH_SECONDS:
-        return FIFTEEN_MINUTES
-    return SIXTY_MINUTES
 
 
 def _server_to_dict(row: aiosqlite.Row) -> dict[str, Any]:
@@ -1295,9 +1283,8 @@ class TrendDatabase:
 
     async def rollup(self, *, now: int | None = None) -> None:
         timestamp = int(now if now is not None else time.time())
-        five_cutoff = bucket_start(timestamp - TWO_DAYS_SECONDS, FIVE_MINUTES)
-        fifteen_cutoff = bucket_start(timestamp - WEEK_SECONDS, FIFTEEN_MINUTES)
-        sixty_cutoff = bucket_start(timestamp - MONTH_SECONDS, SIXTY_MINUTES)
+        five_cutoff = bucket_start(timestamp - WEEK_SECONDS, FIVE_MINUTES)
+        thirty_cutoff = bucket_start(timestamp - MONTH_SECONDS, THIRTY_MINUTES)
         async with self._transaction() as connection:
             await self._rollup(
                 connection,
@@ -1307,21 +1294,14 @@ class TrendDatabase:
             )
             await self._rollup(
                 connection,
-                source_minutes=(ONE_MINUTE, FIVE_MINUTES),
-                target_minutes=FIFTEEN_MINUTES,
-                before=fifteen_cutoff,
-            )
-            await self._rollup(
-                connection,
                 source_minutes=(
                     ONE_MINUTE,
                     FIVE_MINUTES,
                     TEN_MINUTES,
                     FIFTEEN_MINUTES,
-                    THIRTY_MINUTES,
                 ),
-                target_minutes=SIXTY_MINUTES,
-                before=sixty_cutoff,
+                target_minutes=THIRTY_MINUTES,
+                before=thirty_cutoff,
             )
             await connection.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES('last_compaction_at', ?)",
