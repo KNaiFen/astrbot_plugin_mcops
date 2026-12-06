@@ -193,6 +193,8 @@ def execution_configuration(config, steps=(), *, diagnostic=False):
     }
     if actions & {"stop", "restart"}:
         keys.update(("stop_command", "stop_timeout", "restart_prompt"))
+    if "console_command" in actions:
+        keys.add("stop_command")
     if diagnostic or actions & {"script", "start", "restart"}:
         keys.update(("powershell_path", "java_path"))
     if actions & {"start", "restart"}:
@@ -231,7 +233,9 @@ def plan_identity(plan):
     )
 
 
-def validate_group_console_command(command, *, stop_command="stop", instance="实例ID"):
+def validate_group_console_command(
+    command, *, stop_command="stop", instance="实例ID", scheduled=False
+):
     if (
         not isinstance(command, str)
         or len(command) > 1000
@@ -249,6 +253,8 @@ def validate_group_console_command(command, *, stop_command="stop", instance="�
     if verb in {"stop", "restart", "end", "shutdown"} or (
         custom and [verb, *arguments] == [custom[0].rsplit(":", 1)[-1], *custom[1:]]
     ):
+        if scheduled:
+            raise ValueError("定时命令不能用于停服或重启，请改用定时重启。")
         raise ValueError(f"停服或重启请使用 “/mcswitch b:{instance} stop|restart” 。")
     return normalized
 
@@ -353,18 +359,28 @@ def plan_sections(plan):
         elif kind == "snapshot":
             detail = "备份：" + "、".join(step["paths"])
         elif kind == "schedule":
-            detail = f"登记定时{'备份' if step['kind'] == 'backup' else '重启'}：{schedule_time(step)}"
-            if step["kind"] == "backup":
+            schedule_kind = step["kind"]
+            label = {"backup": "备份", "restart": "重启", "command": "命令"}[
+                schedule_kind
+            ]
+            detail = f"登记定时{label}：{schedule_time(step)}"
+            if schedule_kind == "backup":
                 detail += (
                     f"；{'在线' if step['mode'] == 'online' else '停服'}备份："
                     + "、".join(step["paths"])
                     + f"；保留 {step['retain']} 份；保存至 {step['backup_directory']}"
                 )
-            else:
-                offsets = "、".join(map(str, step["announce_minutes"]))
-                detail += (
-                    f"；提前 {offsets} 分钟公告" if offsets else "；不在游戏内提前公告"
+            elif schedule_kind == "command":
+                detail += "；发送命令：" + step["command"]
+            if notice := step.get("pre_notice"):
+                channels = "、".join(
+                    label
+                    for field, label in (("in_game", "游戏内"), ("in_group", "QQ 群"))
+                    if notice[field]
                 )
+                detail += f"；提前 {notice['lead_seconds']} 秒通知{channels}：{notice['message']}"
+            elif offsets := step.get("announce_minutes"):
+                detail += f"；提前 {'、'.join(map(str, offsets))} 分钟公告"
             detail += "；成功也通知" if step["notify_success"] else "；仅通知异常或错过"
             if step.get("replace"):
                 detail += f"；替换原计划 {step['replace']}"

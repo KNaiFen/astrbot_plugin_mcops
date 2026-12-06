@@ -1,7 +1,7 @@
 name: astrbot_plugin_mcops
 display_name: MC 运维台
 desc: 群内监控 Minecraft 服务器并查看趋势，远程管理 Windows 服务端，支持 AI 排障与批准后备份修复。
-version: v0.25.2
+version: v0.25.3
 author: KNaiFen
 repo: https://github.com/KNaiFen/astrbot_plugin_mcops
 astrbot_version: ">=4.30.0"

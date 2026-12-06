@@ -37,7 +37,6 @@ export function setupMonitor({ api, action, show }) {
   const fields = form.elements;
   const shares = $('#monitor-shares'), extras = $('#monitor-extras');
   const refresh = $('#monitor-refresh');
-  let readOnly = new Set();
 
   function changeAction() {
     const current = fields.action.value;
@@ -156,7 +155,7 @@ export function setupMonitor({ api, action, show }) {
     ));
   }
 
-  function renderActiveServer(scope, row, isReadOnly) {
+  function renderActiveServer(scope, row) {
     const item = node('article', null, 'data-item monitor-server-item');
     const head = node('div', null, 'monitor-row-head');
     const title = node('div', null, 'monitor-row-title');
@@ -170,29 +169,27 @@ export function setupMonitor({ api, action, show }) {
       ),
     );
     head.append(title);
-    if (!isReadOnly) {
-      const actions = node('div', null, 'data-actions');
-      actions.append(
-        button('编辑', () => edit(scope, row, 'update'), 'secondary'),
-        row.source_kind === 'managed'
-          ? button('解绑', () => edit(scope, row, 'unbind_managed'), 'secondary')
-          : button('升级为托管服', () => edit(scope, row, 'upgrade_to_managed'), 'secondary'),
-      );
-      const archiveBtn = button('归档', () => quickServerAction(
-        archiveBtn, scope, row, 'delete',
-        `确定归档 #${row.id} ${row.name}？历史趋势将保留，服务器会移至页面底部「已归档服务器」。`,
-        `已归档 #${row.id} ${row.name}。`,
-      ), 'quiet');
-      actions.append(archiveBtn);
-      head.append(actions);
-    }
+    const actions = node('div', null, 'data-actions');
+    actions.append(
+      button('编辑', () => edit(scope, row, 'update'), 'secondary'),
+      row.source_kind === 'managed'
+        ? button('解绑', () => edit(scope, row, 'unbind_managed'), 'secondary')
+        : button('升级为托管服', () => edit(scope, row, 'upgrade_to_managed'), 'secondary'),
+    );
+    const archiveBtn = button('归档', () => quickServerAction(
+      archiveBtn, scope, row, 'delete',
+      `确定归档 #${row.id} ${row.name}？历史趋势将保留，服务器会移至页面底部「已归档服务器」。`,
+      `已归档 #${row.id} ${row.name}。`,
+    ), 'quiet');
+    actions.append(archiveBtn);
+    head.append(actions);
     item.append(head);
     const meta = row.host ? `公开地址：${row.host}` : '未设置公开地址';
     item.append(node('p', meta, 'hint monitor-row-meta'));
     return item;
   }
 
-  function renderArchivedServer(scope, row, isReadOnly) {
+  function renderArchivedServer(scope, row, sharedMain) {
     const info = parseScope(scope);
     const item = node('article', null, 'data-item monitor-server-item is-archived');
     const head = node('div', null, 'monitor-row-head');
@@ -202,28 +199,27 @@ export function setupMonitor({ api, action, show }) {
       node('strong', row.name, 'monitor-server-name'),
       node('span', '已归档', 'instance-state'),
     );
-    head.append(title);
-    if (!isReadOnly) {
-      const actions = node('div', null, 'data-actions');
-      const purgeBtn = button('彻底删除', () => quickServerAction(
-        purgeBtn, scope, row, 'purge',
-        `彻底删除 #${row.id} ${row.name} 后将永久清除全部历史趋势且编号不复用，确定继续？`,
-        `已彻底删除 #${row.id} ${row.name}。`,
-      ), 'quiet');
-      actions.append(purgeBtn);
-      head.append(actions);
-    }
+    if (sharedMain) title.append(node('span', '共享子群（已暂停独立采样）', 'badge'));
+    const actions = node('div', null, 'data-actions');
+    const purgeBtn = button('彻底删除', () => quickServerAction(
+      purgeBtn, scope, row, 'purge',
+      `彻底删除 #${row.id} ${row.name} 后将永久清除全部历史趋势且编号不复用，确定继续？`,
+      `已彻底删除 #${row.id} ${row.name}。`,
+    ), 'quiet');
+    actions.append(purgeBtn);
+    head.append(title, actions);
     item.append(head);
     const scopeLabel = info.subtitle ? `${info.title}（${info.subtitle}）` : info.title;
     const sourceLabel = row.source_kind === 'managed' ? `原托管 · ${row.managed_instance}` : '原外置公网';
     const hostLabel = row.host || '无公开地址';
     item.append(node('p', `所属群：${scopeLabel} · ${sourceLabel} · ${hostLabel} · 归档于 ${formatTime(row.deleted_time)}`, 'hint monitor-row-meta'));
+    if (sharedMain) item.append(node('p', `这是共享前的历史记录，不会出现在共享列表中。维护共享列表请操作主群 ${sharedMain}。`, 'hint'));
     return item;
   }
 
   async function load({ config = true } = {}) {
     const data = await api('GET', 'monitor/overview');
-    readOnly = new Set(data.read_only_scopes);
+    const shared = new Map(Object.entries(data.shared_child_scopes));
     $('#monitor-b-status').textContent = data.b_error
       ? `B 端未连接：${data.b_error}`
       : `B 端已连接 · 发现 ${data.b_instances.length} 台托管实例`;
@@ -233,6 +229,7 @@ export function setupMonitor({ api, action, show }) {
     ])]);
 
     const suggestions = new Set(Object.keys(data.scopes));
+    for (const main of shared.values()) suggestions.add(main);
     for (const platform of data.platforms) suggestions.add(platform.id + ':GroupMessage:');
     $('#monitor-scope-options').replaceChildren(...Array.from(suggestions, value => {
       const item = node('option');
@@ -252,7 +249,7 @@ export function setupMonitor({ api, action, show }) {
       if (!activeRows.length) continue;
       activeScopeCount += 1;
 
-      const isReadOnly = readOnly.has(scope);
+      const sharedMain = shared.get(scope);
       const info = parseScope(scope);
       const block = node('div', null, 'instance monitor-scope');
       const heading = node('div', null, 'instance-heading');
@@ -260,22 +257,21 @@ export function setupMonitor({ api, action, show }) {
       identity.title = info.full;
       identity.append(node('span', info.title, 'instance-title'));
       if (info.subtitle) identity.append(node('span', info.subtitle, 'hint'));
-      identity.append(node('span', `${activeRows.length} 台在用`, 'instance-state running'));
-      if (isReadOnly) identity.append(node('span', '共享子群 · 只读', 'badge'));
+      identity.append(node('span', `${activeRows.length} 台${sharedMain ? '历史记录' : '在用'}`, 'instance-state running'));
+      if (sharedMain) identity.append(node('span', '共享子群（已暂停独立采样）', 'badge'));
       heading.append(identity);
-      if (!isReadOnly) {
-        const addHere = button('添加到此群', () => {
-          resetForm(scope);
-          form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
-          fields.action.focus();
-        }, 'secondary');
-        heading.append(node('div', null, 'actions'));
-        heading.lastElementChild.append(addHere);
-      }
+      const addHere = button(sharedMain ? '添加到主群' : '添加到此群', () => {
+        resetForm(sharedMain || scope);
+        form.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+        fields.action.focus();
+      }, 'secondary');
+      heading.append(node('div', null, 'actions'));
+      heading.lastElementChild.append(addHere);
 
       const body = node('div', null, 'instance-body');
+      if (sharedMain) body.append(node('p', `以下为共享前的历史记录，不会出现在共享列表中。维护共享列表请操作主群 ${sharedMain}。`, 'hint'));
       const list = node('div', null, 'data-list');
-      for (const row of activeRows) list.append(renderActiveServer(scope, row, isReadOnly));
+      for (const row of activeRows) list.append(renderActiveServer(scope, row));
       body.append(list);
       block.append(heading, body);
       scopesEl.append(block);
@@ -293,7 +289,7 @@ export function setupMonitor({ api, action, show }) {
       archivedList.append(node('p', '当前没有已归档服务器。', 'hint'));
     } else {
       for (const [scope, row] of archivedEntries) {
-        archivedList.append(renderArchivedServer(scope, row, readOnly.has(scope)));
+        archivedList.append(renderArchivedServer(scope, row, shared.get(scope)));
       }
     }
 
@@ -309,7 +305,6 @@ export function setupMonitor({ api, action, show }) {
   form.onsubmit = event => {
     event.preventDefault();
     const body = Object.fromEntries(new FormData(form));
-    if (readOnly.has(body.scope_id.trim())) return show('共享子群只读，请到主群管理。', true);
     if (body.action === 'purge' && !window.confirm('彻底删除后无法恢复历史趋势，确定继续？')) return;
     if (body.action === 'unbind_managed' && !body.host) delete body.host;
     action(event.submitter, async () => {

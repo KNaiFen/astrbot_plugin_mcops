@@ -1323,13 +1323,22 @@ class Settings:
             KeyError,
         ) as exc:
             error = str(exc) or "读取 B 端实例清单超时"
+        sharing = plugin.monitor_service.group_sharing
         return {
             "scopes": scopes,
-            "read_only_scopes": [
-                scope
+            "read_only_scopes": [],
+            "shared_child_scopes": {
+                scope: access.data_scope_id
                 for scope in scopes
-                if plugin.monitor_service.group_sharing.is_child_scope_id(scope)
-            ],
+                for route in [parse_scope_group_route(scope)]
+                if (
+                    access := sharing.resolve(
+                        raw_scope_id=scope,
+                        group_id=route.group_id if route else scope,
+                        platform_id=route.platform_id if route else None,
+                    )
+                ).is_child
+            },
             "config": {key: plugin.config.get(key, []) for key in MONITOR_FIELDS},
             "platforms": self.notification_platforms(),
             "b_instances": instances,

@@ -116,7 +116,7 @@ def _normalize_server_id_list(value: Any, *, field: str) -> tuple[int, ...]:
 
 
 class GroupSharingResolver:
-    """把 AstrBot 插件配置解析为同平台内的只读 scope 路由。"""
+    """把 AstrBot 插件配置解析为同平台内的共享 scope 路由。"""
 
     def __init__(self, shares: tuple[GroupShare, ...] = ()):
         self.shares = shares

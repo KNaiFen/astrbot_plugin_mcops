@@ -319,7 +319,7 @@ CHECK_SCHEMA = variants(
 
 
 SCHEDULE_FIELDS = {
-    "kind": {"enum": ["backup", "restart"]},
+    "kind": {"enum": ["backup", "restart", "command"]},
     "at": {"type": "string", "pattern": r"^(?:[01][0-9]|2[0-3]):[0-5][0-9]$"},
     "weekdays": {
         "type": "array",
@@ -334,11 +334,35 @@ SCHEDULE_FIELDS = {
     },
     "mode": {"enum": ["online", "offline"]},
     "retain": {"type": "integer", "minimum": 1},
+    "command": {"type": "string", "minLength": 1, "maxLength": 1000},
     "announce_minutes": {
         "type": "array",
         "uniqueItems": True,
         "items": {"type": "integer", "minimum": 1, "maximum": 720},
     },
+    "pre_notice": contract(
+        {
+            "lead_seconds": {"type": "integer", "minimum": 1, "maximum": 43200},
+            "message": {"type": "string", "minLength": 1, "maxLength": 500},
+            "in_game": {"type": "boolean"},
+            "in_game_color": {
+                "enum": [
+                    "default",
+                    "gold",
+                    "yellow",
+                    "red",
+                    "green",
+                    "aqua",
+                    "blue",
+                    "light_purple",
+                    "white",
+                    "gray",
+                ]
+            },
+            "in_group": {"type": "boolean"},
+        },
+        ("lead_seconds", "message", "in_game", "in_group"),
+    ),
     "notify_success": {"type": "boolean"},
     "replace": {"type": "string", "pattern": r"^[0-9a-f]{32}$"},
 }

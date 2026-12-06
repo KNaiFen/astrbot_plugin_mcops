@@ -18,6 +18,6 @@ PLAYBOOKS = {
 停服即时筛选用 region_prune by_filter，必须限定世界或维度、bounds、entity_type/name/legacy_id 和 max_matches；超限整步不写入。核对清单计数、文件范围与样本后再提案，失败保留现场。""",
     "mod_install": """下载与安装 MOD：先用 mc_inventory 核对当前服务端实际版本、加载器、嵌套 JAR、依赖与清单，不用文件名猜身份。
 查来源用 mc_mods，下载经 mc_mods/mc_download 进 B 暂存区，不默认最新版，不直接执行未核实文件；再通过 mc_propose 的 install_download 提交安装，并在方案里写清目标路径及须移除的旧文件。""",
-    "schedule": """定时备份与重启：先核实实例与 B 本地时间，再用单独的 mc_propose 提交唯一一个 schedule 步骤，不与修复、试服或 continuation 合并，每步对应独立短码批准。
-每天只填 at（HH:MM）；每周另填 weekdays（1 为周一，7 为周日）。备份明确 mode（online/offline）、paths 和 retain；重启可用 announce_minutes 调整提前公告分钟（默认 10 和 1），notify_success 默认关闭。调整旧计划时填 replace 指明旧计划编号重新审核与批准。""",
+    "schedule": """定时维护：先核实实例与 B 本地时间，再用单独的 mc_propose 提交唯一一个 schedule 步骤，不与修复、试服或 continuation 合并，每步对应独立短码批准。
+每天只填 at（HH:MM）；每周另填 weekdays（1 为周一，7 为周日）。备份明确 mode（online/offline）、paths 和 retain；定时命令只填一条 command，停服或重启应使用定时重启。三种计划均可用 pre_notice 指定提前秒数、文案以及游戏内和群通知渠道；重启也可显式填写旧式 announce_minutes，两种公告不可同时启用。notify_success 默认关闭。调整旧计划时填 replace 指明旧计划编号重新审核与批准。""",
 }

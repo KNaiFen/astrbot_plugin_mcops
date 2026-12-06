@@ -401,9 +401,12 @@ class Reads:
         await asyncio.gather(*(cancel(key) for key in self.background))
 
 
-def performance_lines(meta, sample, window):
+def performance_lines(meta, sample, window, *, multi):
+    performance, chunks, memory, hints = [], [], [], []
     windows = {item["window_seconds"]: item for item in sample.get("extra_windows", ())}
     windows[window] = sample
+    if multi:
+        windows.setdefault(10, {})
     for seconds, item in sorted(windows.items()):
         tick = item.get("tick_ms") or {}
         tps, mean = item.get("tps"), tick.get("mean")
@@ -412,8 +415,10 @@ def performance_lines(meta, sample, window):
         tps_text = f"{tps:.2f}" if tps is not None else "无样本"
         mspt_text = f"{mean:.2f}" if mean is not None else "无样本"
         if mean is not None and (maximum := tick.get("max")) is not None:
-            mspt_text += f" / MAX {maximum:.1f}（慢拍 {tick['slow_ticks']}）"
-        yield f"近 {seconds} 秒：TPS {tps_text}，MSPT {mspt_text}"
+            mspt_text += f" / MAX {maximum:.1f}（慢Tick {tick['slow_ticks']}）"
+        performance.extend(
+            (f"近 {seconds} 秒性能数据：", f"TPS {tps_text}，MSPT {mspt_text}")
+        )
 
     dimensions = {
         "minecraft:overworld": "主世界",
@@ -432,15 +437,17 @@ def performance_lines(meta, sample, window):
         if len(active) > 3:
             details += f" 等 {len(active)} 个维度"
         suffix = f" · {details}" if details else ""
-        yield f"已加载区块：{loaded:,}（强加载 {forced:,}{suffix}）"
+        chunks.extend((f"已加载区块：{loaded:,}", f"（强加载 {forced:,}{suffix}）"))
 
     jvm = meta.get("jvm") or {}
     if heap := jvm.get("heap"):
         used = heap["used"] / 1024**3
         if maximum := heap.get("max"):
-            yield f"JVM 堆内存：{used:.1f} / {maximum / 1024**3:.1f} GiB（{heap['used'] / maximum:.0%}）"
+            memory.append(
+                f"JVM 堆内存：{used:.1f} / {maximum / 1024**3:.1f} GiB（{heap['used'] / maximum:.0%}）"
+            )
         else:
-            yield f"JVM 堆内存：已用 {used:.1f} GiB"
+            memory.append(f"JVM 堆内存：已用 {used:.1f} GiB")
 
     gc = jvm.get("gc") or {}
     pause, total = sample.get("gc_pause_ms"), gc.get("collection_time_ms")
@@ -454,33 +461,36 @@ def performance_lines(meta, sample, window):
             if maximum := gc.get("gc_max_pause_ms"):
                 info.append(f"最长 {maximum:g} ms")
             if affected := sample.get("gc_affected_ticks"):
-                info.append(f"影响 {affected} 拍")
+                info.append(f"影响 {affected} Tick")
         elif total is not None:
             info.append(f"总耗时 {total:g} ms")
-        yield f"GC（近 {window} 秒）：{' · '.join(info)}"
+        memory.append(f"GC（近 {window} 秒）：{' · '.join(info)}")
 
     control = sample.get("tick_control") or {}
     if control.get("frozen"):
-        yield "Tick 已冻结"
+        hints.append("Tick 已冻结")
     if control.get("sprinting"):
-        yield "Tick 正在加速"
+        hints.append("Tick 正在加速")
     if (target := control.get("target_tps", 20)) != 20:
-        yield f"目标 TPS：{target:g}"
+        hints.append(f"目标 TPS：{target:g}")
     backlog = sum(
         world.get(field) or 0
         for world in worlds
         for field in ("block_scheduled_backlog", "fluid_scheduled_backlog")
     )
     if backlog >= 1000:
-        yield f"计划刻积压偏高：{backlog:,}"
+        hints.append(f"计划刻积压偏高：{backlog:,}")
     mean = (sample.get("tick_ms") or {}).get("mean")
     if mean:
         for dimension in sample.get("dimensions", ()):
             cost = dimension["tick_ms"].get("mean") or 0
             if cost >= 35 and cost >= mean * 0.5:
                 name = dimension["dimension"]
-                yield f"维度耗时偏高：{dimensions.get(name, name)}（平均 {cost:.1f} ms）"
+                hints.append(
+                    f"维度耗时偏高：{dimensions.get(name, name)}（平均 {cost:.1f} ms）"
+                )
                 break
+    return performance, chunks, memory, hints
 
 
 async def server_status(
@@ -521,6 +531,7 @@ async def server_status(
         )
 
     probe = metrics["probe"]
+    performance, chunks, memory, hints = [], [], [], []
     if not running:
         lines.append(
             "当前无法读取 Probe 玩家及性能数据。"
@@ -619,20 +630,28 @@ async def server_status(
             if detailed:
                 (result,) = samples
                 if isinstance(result, Exception):
-                    lines.append(f"TPS／MSPT：读取失败（{str(result) or '请求超时'}）")
+                    performance.append(
+                        f"TPS／MSPT：读取失败（{str(result) or '请求超时'}）"
+                    )
                 else:
                     meta, rows = result
                     sample = rows[0] if rows else {}
-                    if multi and not sample.get("extra_windows"):
-                        lines.append("近 10 秒：TPS 无样本，MSPT 无样本")
-                    lines.extend(performance_lines(meta, sample, window))
+                    performance, chunks, memory, hints = performance_lines(
+                        meta, sample, window, multi=multi
+                    )
         finally:
             await reads.stop()
-    if reads.cleanup_failed:
-        lines.append("未能确认 B 的查询已取消，详情见本地诊断。")
     if detailed and row.get("maintenance_active"):
-        lines.append("维护任务进行中")
-    return "\n".join(lines)
+        hints.append("维护任务进行中")
+    if reads.cleanup_failed:
+        (hints if detailed else lines).append(
+            "未能确认 B 的查询已取消，详情见本地诊断。"
+        )
+    return "\n\n".join(
+        "\n".join(section)
+        for section in (lines, performance, chunks, memory, hints)
+        if section
+    )
 
 
 async def answer_question(

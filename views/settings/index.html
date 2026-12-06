@@ -245,7 +245,7 @@
               <label>只读问答最多模型步数<input type="number" name="ask_max_steps" min="1" max="200" step="1" value="10" required></label>
               <label>只读问答超时秒数<input type="number" name="ask_timeout_seconds" min="1" step="1" value="180" required></label>
               <label>群命令防抖秒数<input type="number" name="command_debounce_seconds" min="0" step="1" value="10" required></label>
-              <p class="hint">默认 10 秒。同群相同内容的命令在这段时间内只受理一次，重复消息不回复。填 0 可关闭。</p>
+              <p class="hint">默认 10 秒。同群成员的相同命令在这段时间内只受理一次，重复消息不回复。对管理员不生效，填 0 可关闭。</p>
               <label>QQ 长回复合集门槛（字符数）<input type="number" name="group_forward_threshold" min="1" step="1" required></label>
               <p class="hint">默认 400。单条回复超过此值时发成一张合集卡片。</p>
             </div>
@@ -321,10 +321,40 @@
       <section id="maintenance" class="settings-section" aria-labelledby="maintenance-title">
         <header class="section-heading"><h2 id="maintenance-title">定时维护</h2><p>Web 管理员可直接登记计划，B 使用现有调度器、实例锁和路径校验。</p></header>
         <div class="panel">
-          <div class="toolbar"><button id="refresh-schedules" type="button" class="secondary">刷新计划</button><button id="new-schedule" type="button">创建计划</button><select id="schedule-kind-filter" aria-label="按计划类型筛选"><option value="">全部类型</option><option value="backup">备份</option><option value="restart">重启</option></select><select id="schedule-instance-filter" aria-label="按计划实例筛选"></select></div>
+          <div class="toolbar"><button id="refresh-schedules" type="button" class="secondary">刷新计划</button><button id="new-schedule" type="button">创建计划</button><select id="schedule-kind-filter" aria-label="按计划类型筛选"><option value="">全部类型</option><option value="backup">备份</option><option value="restart">重启</option><option value="command">定时执行命令</option></select><select id="schedule-instance-filter" aria-label="按计划实例筛选"></select></div>
           <p id="schedule-health" class="hint" role="status"></p>
           <form id="schedule-form" class="settings-form" hidden>
-            <input type="hidden" name="id"><label>实例<select name="instance" id="schedule-instance"></select></label><label>类型<select name="kind"><option value="backup">定时备份</option><option value="restart">定时重启</option></select></label><label>本地时间<input name="at" type="time" required></label><label>周期（1=周一，7=周日，留空每天）<input name="weekdays" placeholder="1,2,3,4,5"></label><label>模式<select name="mode"><option value="online">在线</option><option value="offline">停服</option></select></label><label>保留份数<input name="retain" type="number" min="1" value="3"></label><label>备份路径（每行相对路径）<textarea name="paths" rows="2"></textarea></label><label>公告分钟（每行一个）<textarea name="announce_minutes" rows="2" placeholder="10&#10;1"></textarea></label><label class="switch-row"><span>成功通知</span><input class="switch" name="notify_success" type="checkbox"></label><div class="actions"><button type="submit">保存计划</button><button id="cancel-schedule" type="button" class="secondary">取消</button></div>
+            <input type="hidden" name="id">
+            <label>实例<select name="instance" id="schedule-instance"></select></label>
+            <label>类型<select name="kind"><option value="backup">定时备份</option><option value="restart">定时重启</option><option value="command">定时执行命令</option></select></label>
+            <label>本地时间<input name="at" type="time" required></label>
+            <label>周期（1=周一，7=周日，留空每天）<input name="weekdays" placeholder="1,2,3,4,5"></label>
+            <label>模式<select name="mode"><option value="online">在线</option><option value="offline">停服</option></select></label>
+            <label>保留份数<input name="retain" type="number" min="1" value="3"></label>
+            <label>备份路径（每行相对路径）<textarea name="paths" rows="2"></textarea></label>
+            <label hidden>控制台命令<input name="command" maxlength="1000" placeholder="填写一条命令"></label>
+            <p id="schedule-legacy-notice" class="hint" hidden></p>
+            <details id="schedule-notice-panel" class="instance-advanced">
+              <summary>提前通知（可选）</summary>
+              <div class="details-body">
+                <label class="switch-row"><span>启用提前通知</span><input class="switch" name="notice_enabled" type="checkbox"></label>
+                <label>提前秒数<input name="notice_seconds" type="number" min="1" max="43200" value="60"></label>
+                <label>通知内容<input name="notice_message" maxlength="500"></label>
+                <label class="switch-row"><span>游戏内通知</span><input class="switch" name="notice_game" type="checkbox"></label>
+                <label>游戏内颜色 <span id="schedule-color-preview" class="schedule-color-preview" aria-hidden="true"></span>
+                  <select name="notice_color">
+                    <option value="gold">金色</option><option value="yellow">黄色</option><option value="red">红色</option>
+                    <option value="green">绿色</option><option value="aqua">青色</option><option value="blue">蓝色</option>
+                    <option value="light_purple">粉紫</option><option value="white">白色</option><option value="gray">灰色</option>
+                    <option value="default">默认无颜色</option>
+                  </select>
+                </label>
+                <label class="switch-row"><span>QQ 群通知</span><input class="switch" name="notice_group" type="checkbox"></label>
+                <p class="hint">QQ 通知发往该实例配置的通知群；提前量较短时受轮询间隔影响，将尽力送达。</p>
+              </div>
+            </details>
+            <label class="switch-row"><span>成功通知</span><input class="switch" name="notify_success" type="checkbox"></label>
+            <div class="actions"><button type="submit">保存计划</button><button id="cancel-schedule" type="button" class="secondary">取消</button></div>
           </form>
           <p id="schedule-error" class="modal-error" role="alert"></p>
           <div id="schedules" class="data-list" aria-live="polite"></div>

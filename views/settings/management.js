@@ -237,11 +237,26 @@ export function createManagement({ api, hostApi, bridge, action, show, loadHost,
 
   const scheduleForm = $('#schedule-form');
   const scheduleFields = scheduleForm.elements;
+  const scheduleLabels = { backup: '定时备份', restart: '定时重启', command: '定时执行命令' };
+  const noticeColors = { gold: '#ffaa00', yellow: '#ffff55', red: '#ff5555', green: '#55ff55', aqua: '#55ffff', blue: '#5555ff', light_purple: '#ff55ff', white: '#fff', gray: '#aaa' };
   let scheduleRows = [];
+  let legacyNotice = [];
   function scheduleMode() {
-    const isBackup = scheduleFields.kind.value === 'backup';
-    for (const name of ['mode', 'retain', 'paths', 'announce_minutes']) scheduleFields[name].closest('label').hidden = (name === 'announce_minutes') === isBackup;
-    scheduleFields.paths.required = isBackup;
+    const f = scheduleFields, kind = f.kind.value, enabled = f.notice_enabled.checked;
+    for (const name of ['mode', 'retain', 'paths']) {
+      f[name].closest('label').hidden = f[name].disabled = kind !== 'backup';
+    }
+    f.paths.required = kind === 'backup';
+    f.command.closest('label').hidden = f.command.disabled = kind !== 'command';
+    f.command.required = kind === 'command';
+    for (const name of ['notice_seconds', 'notice_message', 'notice_game', 'notice_group']) f[name].disabled = !enabled;
+    f.notice_seconds.required = f.notice_message.required = enabled;
+    f.notice_color.closest('label').hidden = f.notice_color.disabled = !(enabled && f.notice_game.checked);
+    const preview = $('#schedule-color-preview');
+    preview.style.backgroundColor = noticeColors[f.notice_color.value] || 'transparent';
+    const old = $('#schedule-legacy-notice');
+    old.hidden = kind !== 'restart' || !legacyNotice.length;
+    old.textContent = `当前计划沿用旧公告：提前 ${legacyNotice.join('、')} 分钟；保持下方未启用可继续沿用，启用自定义提前通知后将替换。`;
   }
   function editSchedule(row) {
     const spec = row?.spec || {};
@@ -254,12 +269,22 @@ export function createManagement({ api, hostApi, bridge, action, show, loadHost,
     scheduleFields.mode.value = spec.mode || 'online';
     scheduleFields.retain.value = spec.retain || 3;
     scheduleFields.paths.value = (spec.paths || []).join('\n');
-    scheduleFields.announce_minutes.value = (spec.announce_minutes ?? [10, 1]).join('\n');
+    scheduleFields.command.value = spec.command || '';
+    const notice = spec.pre_notice;
+    legacyNotice = spec.kind === 'restart' && !notice ? spec.announce_minutes || [] : [];
+    $('#schedule-notice-panel').open = !!notice;
+    scheduleFields.notice_enabled.checked = !!notice;
+    scheduleFields.notice_seconds.value = notice?.lead_seconds ?? 60;
+    scheduleFields.notice_message.value = notice?.message ?? '';
+    scheduleFields.notice_game.checked = notice?.in_game ?? true;
+    scheduleFields.notice_group.checked = notice?.in_group ?? false;
+    scheduleFields.notice_color.value = notice?.in_game_color ?? 'gold';
     scheduleFields.notify_success.checked = !!spec.notify_success;
     $('#schedule-error').textContent = '';
     scheduleMode(); scheduleForm.hidden = false; scheduleFields.at.focus();
   }
   scheduleFields.kind.onchange = scheduleMode;
+  scheduleFields.notice_enabled.onchange = scheduleFields.notice_game.onchange = scheduleFields.notice_color.onchange = scheduleMode;
   function drawSchedules() {
     const area = $('#schedules');
     const kind = $('#schedule-kind-filter').value, instance = $('#schedule-instance-filter').value;
@@ -268,11 +293,16 @@ export function createManagement({ api, hostApi, bridge, action, show, loadHost,
     if (!rows.length) area.textContent = '没有符合条件的计划。';
     for (const row of rows) {
       const spec = row.spec;
-      const backup = spec.kind === 'backup';
       const periodic = spec.weekdays?.map(day => '一二三四五六日'[day - 1]).join('、');
-      const scope = backup ? `${spec.mode === 'online' ? '在线' : '停服'} · 保留 ${spec.retain} 份\n路径：${spec.paths.join('、')}` : `公告：${spec.announce_minutes.join('、') || '无'}${spec.announce_minutes.length ? ' 分钟前' : ''}`;
+      const scope = spec.kind === 'backup'
+        ? `备份方式：${spec.mode === 'online' ? '在线' : '停服'} · 保留 ${spec.retain} 份\n路径：${spec.paths.join('、')}\n`
+        : spec.kind === 'command' ? `命令：${spec.command}\n` : '';
+      const notice = spec.pre_notice;
+      const noticeText = notice
+        ? `提前 ${notice.lead_seconds} 秒 · ${[notice.in_game && '游戏内', notice.in_group && 'QQ 群'].filter(Boolean).join('、')}：${notice.message}`
+        : spec.announce_minutes?.length ? `旧公告：提前 ${spec.announce_minutes.join('、')} 分钟` : '提前通知：无';
       const result = row.last_result ? `${row.last_result.status}：${row.last_result.message || '—'}` : '尚无结果';
-      const card = item(`${row.instance} · 定时${backup ? '备份' : '重启'}`, `${row.id} · ${periodic ? `每周${periodic}` : '每天'} ${spec.at}（B 本地）\n${scope}\n${spec.notify_success ? '成功也通知' : '仅通知异常'} · 下次 ${row.next_local || '—'}\n上次：${result}`, row.state);
+      const card = item(`${row.instance} · ${scheduleLabels[spec.kind]}`, `${row.id} · ${periodic ? `每周${periodic}` : '每天'} ${spec.at}（B 本地）\n${scope}${noticeText}\n${spec.notify_success ? '成功也通知' : '仅通知异常'} · 下次 ${row.next_local || '—'}\n上次：${result}`, row.state);
       const actions = node('div', null, 'data-actions');
       const update = async command => { await post('host', { action: 'schedule', command, id: row.id }); await schedules(); };
       actions.append(button('编辑', () => editSchedule(row)), run(row.state === 'paused' ? '恢复' : '暂停', () => update(row.state === 'paused' ? 'resume' : 'pause')), button('删除', () => confirm('删除定时计划', `${row.instance} · ${row.id}。已启动的维护仍会结算。`, () => update('delete')), 'quiet'));
@@ -306,9 +336,18 @@ export function createManagement({ api, hostApi, bridge, action, show, loadHost,
       const weekdays = numbers(f.weekdays.value);
       if (weekdays.length) spec.weekdays = weekdays;
       if (kind === 'backup') Object.assign(spec, { mode: f.mode.value, retain: Number(f.retain.value), paths: lines(f.paths.value) });
-      else spec.announce_minutes = numbers(f.announce_minutes.value);
+      else if (kind === 'command') spec.command = f.command.value.trim();
       try {
-        if ([...weekdays, ...(spec.announce_minutes || [])].some(value => !Number.isInteger(value))) throw new Error('星期及公告分钟须填写整数。');
+        if (weekdays.some(value => !Number.isInteger(value))) throw new Error('星期须填写整数。');
+        if (f.notice_enabled.checked) {
+          if (!f.notice_game.checked && !f.notice_group.checked) throw new Error('提前通知至少选择一个渠道。');
+          spec.pre_notice = {
+            lead_seconds: Number(f.notice_seconds.value), message: f.notice_message.value.trim(),
+            in_game: f.notice_game.checked, in_group: f.notice_group.checked, in_game_color: f.notice_color.value,
+          };
+        } else if (kind === 'restart' && legacyNotice.length) {
+          spec.announce_minutes = legacyNotice;
+        }
         await post('host', { action: 'schedule', command: id ? 'edit' : 'create', id, instance: f.instance.value, spec });
         scheduleForm.hidden = true; await schedules(); show('定时计划已保存。');
       } catch (error) { errorArea.textContent = error.message; }

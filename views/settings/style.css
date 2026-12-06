@@ -255,6 +255,14 @@ dialog::backdrop { background: rgb(0 0 0 / 45%); }
   border-radius: 8px;
   background: var(--subtle);
 }
+.schedule-color-preview {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  border: 1px solid var(--border);
+  border-radius: 3px;
+  vertical-align: middle;
+}
 .text-preview { max-height: 45vh; min-width: 0; padding: 10px; overflow: auto; border-radius: 8px; background: var(--subtle); }
 .text-preview, .text-preview pre { white-space: pre-wrap; overflow-wrap: anywhere; }
 .text-preview pre { margin: 2px 0; }

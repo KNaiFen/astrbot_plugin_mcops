@@ -910,7 +910,7 @@ class MCAI(Star):
                 )
             return
 
-        groups, disk_updates = {}, {}
+        groups, disk_updates, records = {}, {}, []
         stale = []
         for row in items:
             origin = routes.get(row["instance"], routes.get("*"))
@@ -928,6 +928,27 @@ class MCAI(Star):
             if self.store.get("outbox", "incident-" + identity) or self.store.get(
                 "incident_notified", identity
             ):
+                continue
+            if row.get("type") == "schedule" and row.get("status") == "notice":
+                records.append(("incident_notified", identity, {"time": poll_now}))
+                expires_at = row.get("expires_at")
+                if expires_at is None or poll_now < expires_at:
+                    key = "incident-" + identity
+                    records.append(
+                        (
+                            "outbox",
+                            key,
+                            {
+                                "id": key,
+                                "task": None,
+                                "origin": origin,
+                                "mention": None,
+                                "text": row["summary"],
+                                "expires_at": expires_at,
+                                "sent": False,
+                            },
+                        )
+                    )
                 continue
             if row.get("reason") == "disk_low" and "affected_volumes" in row:
                 disk_key = json.dumps([client.url, origin])
@@ -960,9 +981,9 @@ class MCAI(Star):
                 continue
             groups.setdefault(origin, []).append(row)
 
-        records = [
+        records.extend(
             ("disk_alert_group", key, state) for key, state in disk_updates.items()
-        ]
+        )
         for origin, batch in groups.items():
             if len(batch) == 1:
                 row = batch[0]
@@ -1007,7 +1028,7 @@ class MCAI(Star):
             )
         if records or cursor != existing_cursor:
             self.store.save_many(*records, ("incident_cursor", client.url, cursor))
-        if groups:
+        if any(kind == "outbox" for kind, _, _ in records):
             self.tasks.wake_outbox()
         if stale:
             self.store.log(
@@ -1030,7 +1051,7 @@ class MCAI(Star):
                 sqlite3.Error,
             ) as exc:
                 self.store.log("incident_delivery_pending", error=str(exc))
-            await asyncio.sleep(15)
+            await asyncio.sleep(5)
 
     async def manage_schedules(self, tail, is_admin, sender):
         parts = tail.split()
@@ -1043,7 +1064,9 @@ class MCAI(Star):
                 states = {"active": "启用", "paused": "暂停"}
                 lines = []
                 for row in result["items"]:
-                    kind = "备份" if row["spec"]["kind"] == "backup" else "重启"
+                    kind = {"backup": "备份", "restart": "重启", "command": "命令"}[
+                        row["spec"]["kind"]
+                    ]
                     last = row.get("last_result", {}).get("message", "尚未执行")
                     lines.append(
                         f"{row['id']} · {row['instance']} · {kind} · {schedule_time(row['spec'])}"
@@ -1213,13 +1236,8 @@ class MCAI(Star):
         )
         self.tasks.wake_outbox()
 
-    def require_monitor_write(self, scope_id):
-        if self.monitor_service.group_sharing.is_child_scope_id(scope_id):
-            raise ValueError("共享子群只读，请到主群管理服务器或执行控制操作")
-
     async def change_monitor_server(self, scope, action, fields):
         db = self.trend_db
-        self.require_monitor_write(scope)
         identifier = fields.get("identifier", "")
         if action in ("bind_managed", "upgrade_to_managed"):
             instance = normalize_instance_id(fields["instance_id"])
@@ -1227,7 +1245,6 @@ class MCAI(Star):
                 instances = await self.monitor_instances()
             if not any(row["instance"] == instance for row in instances):
                 raise ValueError("B 端实例不存在，请核对实例 ID")
-            self.require_monitor_write(scope)
             if action == "bind_managed":
                 row = await db.bind_managed_server(
                     scope,
@@ -1313,9 +1330,7 @@ class MCAI(Star):
                 detailed=detailed,
             )
         if command == "mc":
-            removed = (
-                await self.cleanup_monitor_servers(scope) if not access.is_child else []
-            )
+            removed = await self.cleanup_monitor_servers(scope)
             servers = await self.trend_db.get_all_servers(scope)
             if not servers:
                 text = "本群暂无在用服务器。"
@@ -1356,7 +1371,6 @@ class MCAI(Star):
                 await self.resolve_monitor_target(scope, tail, is_admin)
             )
 
-        self.require_monitor_write(access.raw_scope_id)
         if command == "mccleanup" and not tail:
             removed = await self.cleanup_monitor_servers(scope)
             return (
@@ -1541,7 +1555,7 @@ class MCAI(Star):
         if not self._group_allowed(event, group, trace):
             return
         reserved_key = None
-        stamp = self._command_window_stamp()
+        stamp = self._command_window_stamp() if not is_admin else None
         if stamp is not None:
             scope = (event.get_platform_id(), group)
             fp = command_fingerprint(
@@ -1551,13 +1565,13 @@ class MCAI(Star):
             shared_key = (scope, "shared", fp)
             denied_key = (scope, "denied", fp)
             sender_key = (scope, "sender", sender, fp)
-            keys = (shared_key,) if is_admin else (shared_key, denied_key, sender_key)
-            if any(key in self.command_recent for key in keys):
+            if any(
+                key in self.command_recent
+                for key in (shared_key, denied_key, sender_key)
+            ):
                 self._stop_debounced(event, trace)
                 return
-            if is_admin:
-                reserved_key = shared_key
-            elif command == "aiask" and self.config.get("allow_member_ask", False):
+            if command == "aiask" and self.config.get("allow_member_ask", False):
                 reserved_key = sender_key
             else:
                 reserved_key = denied_key
@@ -1565,8 +1579,10 @@ class MCAI(Star):
         status = "handled"
         send = event.send
         onebot = event.get_platform_name() == "aiocqhttp"
+        direct = command in MC_COMMANDS
 
         async def traced_send(message):
+            nonlocal status
             reply_text = message.get_plain_text()
             merged = next(
                 (part for part in message.chain if isinstance(part, Nodes)), None
@@ -1585,6 +1601,8 @@ class MCAI(Star):
             try:
                 result = await send(message)
             except Exception as exc:
+                if direct:
+                    status = "failed"
                 trace_event(
                     self.store,
                     "command_reply_failed",
@@ -1628,10 +1646,27 @@ class MCAI(Star):
                         event.get_self_id(),
                     )
                 ]
+                if direct:
+                    return MessageChain(chain)
                 if settings["reply_with_mention"]:
                     chain.append(At(qq=sender))
                 return event.chain_result(chain)
+            if direct:
+                prefix = self.context.get_config(event.unified_msg_origin)[
+                    "platform_settings"
+                ]["reply_prefix"]
+                return MessageChain([Plain(prefix + combined)])
             return event.plain_result(combined)
+
+        async def send_direct(text):
+            for part in (text,) if onebot else message_parts(text):
+                await event.send(reply(part))
+
+        async def send_charts(chain):
+            trace_event(
+                self.store, "command_reply", **trace, reply="", status="prepared"
+            )
+            await event.send(MessageChain(chain))
 
         try:
             # Start the outbox even on installs without providers, after admitting the command.
@@ -1639,31 +1674,32 @@ class MCAI(Star):
             if command not in MEMBER_COMMANDS:
                 if not is_admin:
                     status = "rejected"
-                    yield reply(
+                    response = reply(
                         "该指令仅管理员可用。普通成员可使用 “/aisay 任务名 内容” 补充线索，或 “/aihelp” / “/mchelp” 查看可用指令。"
                     )
+                    if direct:
+                        await event.send(response)
+                    else:
+                        yield response
                     return
             if command == "aihelp":
                 yield reply(HELP_TEXT)
                 return
-            if command in MC_COMMANDS:
+            if direct:
                 access = self.monitor_service.group_sharing.resolve(
                     raw_scope_id=event.unified_msg_origin,
                     group_id=group,
                     platform_id=event.get_platform_id(),
                 )
             if command == "mctime":
-                if tail.strip() != "list":
-                    self.require_monitor_write(access.raw_scope_id)
                 text = await self.manage_schedules(tail, is_admin, sender)
-                for part in (text,) if onebot else message_parts(text):
-                    yield reply(part)
+                await send_direct(text)
                 return
             if command == "mcdata":
                 charts, warning = await self.monitor_charts(access.data_scope_id, tail)
                 groups = [[Image.fromBase64(chart.image_base64)] for chart in charts]
                 if onebot and len(groups) > 1:
-                    yield event.chain_result(
+                    await send_charts(
                         [
                             Nodes(
                                 nodes=[
@@ -1679,19 +1715,17 @@ class MCAI(Star):
                     )
                 else:
                     for parts in groups:
-                        yield event.chain_result(parts)
+                        await send_charts(parts)
                 if warning:
-                    yield reply(warning)
+                    await event.send(reply(warning))
                 return
             if command in MC_COMMANDS - {"mcswitch", "mccmd"}:
                 text = await self.monitor_text(
                     command, tail, access, is_admin, trace["event_id"]
                 )
-                for part in (text,) if onebot else message_parts(text):
-                    yield reply(part)
+                await send_direct(text)
                 return
             if command == "mccmd":
-                self.require_monitor_write(access.raw_scope_id)
                 identifier, console_command = parse_mccmd(raw_text)
                 target = await self.resolve_monitor_target(
                     access.data_scope_id, identifier, is_admin, allow_direct=True
@@ -1723,8 +1757,7 @@ class MCAI(Star):
                     text += f"等待 {result['elapsed']:.1f} 秒内控制台无新增输出（部分命令静默生效或执行较慢）。"
                 if result["gap"]:
                     text += "\n控制台输出过快，部分早期行已淘汰。"
-                for part in (text,) if onebot else message_parts(text):
-                    yield reply(part)
+                await send_direct(text)
                 return
             if command == "mcswitch":
                 parts = tail.split()
@@ -1740,7 +1773,6 @@ class MCAI(Star):
                         "用法：“/mcswitch 实例ID start|stop|restart|forcestop|forcerestart [confirm]” 。"
                         "请用 “/mc” 查询实例 ID。"
                     )
-                self.require_monitor_write(access.raw_scope_id)
                 identifier, action = parts[:2]
                 selected = await self.resolve_monitor_target(
                     access.data_scope_id, identifier, is_admin, allow_direct=True
@@ -1754,7 +1786,7 @@ class MCAI(Star):
                         action,
                         f"qq:{sender}",
                         origin=event.unified_msg_origin,
-                        mention=sender,
+                        mention=None,
                         confirm=len(parts) == 3,
                     )
                 except (aiohttp.ClientError, TimeoutError, RemoteError) as exc:
@@ -1763,7 +1795,7 @@ class MCAI(Star):
                     ) from exc
                 if control is None:
                     if result.get("already_stopped"):
-                        yield reply(result["message"])
+                        await event.send(reply(result["message"]))
                         return
                     target = (
                         "Java" if result["target"] == "java" else "start.bat 启动链"
@@ -1777,15 +1809,19 @@ class MCAI(Star):
                         if previous
                         else f"{label} 将{SERVER_ACTIONS[action]}"
                     )
-                    yield reply(
-                        f"{description}：{target} PID {result['pid']}。"
-                        "强制结束可能丢失未保存的数据。"
-                        f"确认后请在 120 秒内发送 “/mcswitch b:{name} {action} confirm” 。"
+                    await event.send(
+                        reply(
+                            f"{description}：{target} PID {result['pid']}。"
+                            "强制结束可能丢失未保存的数据。"
+                            f"确认后请在 120 秒内发送 “/mcswitch b:{name} {action} confirm” 。"
+                        )
                     )
                     return
                 try:
-                    yield reply(
-                        f"{name} {SERVER_ACTIONS[action]}已提交（操作编号 {control['id']}），正在执行…"
+                    await event.send(
+                        reply(
+                            f"{name} {SERVER_ACTIONS[action]}已提交（操作编号 {control['id']}），正在执行…"
+                        )
                     )
                 finally:
                     self.tasks.observe_control_later(control)
@@ -2223,24 +2259,31 @@ class MCAI(Star):
             TimeoutError,
             sqlite3.IntegrityError,
         ) as exc:
+            if status == "failed":
+                trace["error"] = f"{type(exc).__name__}: {exc}"
+                raise
             status = "rejected"
             text = (
                 "服务器名称、地址或托管实例 ID 已在本群使用"
                 if isinstance(exc, sqlite3.IntegrityError)
                 else str(exc) or "请求超时，请稍后重试。"
             )
-            for part in (
-                message_parts(text) if command == "aiapply" and not onebot else (text,)
-            ):
-                yield reply(part)
+            if direct:
+                await event.send(reply(text))
+            else:
+                for part in (
+                    message_parts(text)
+                    if command == "aiapply" and not onebot
+                    else (text,)
+                ):
+                    yield reply(part)
         except Exception as exc:
             status = "failed"
             trace["error"] = f"{type(exc).__name__}: {exc}"
             raise
         finally:
             if (
-                not is_admin
-                and status == "handled"
+                status == "handled"
                 and reserved_key is not None
                 and self.command_recent.get(reserved_key) == stamp
             ):
@@ -2250,7 +2293,7 @@ class MCAI(Star):
                 )
                 del self.command_recent[reserved_key]
             trace_event(self.store, "command_result", **trace, status=status)
-            if status != "failed":
+            if direct or status != "failed":
                 # yield 的回复先经过发送阶段，再终止后续处理。
                 event.stop_event()
 
@@ -2277,7 +2320,7 @@ class MCAI(Star):
         trace_event(self.store, "plugin_command", **trace)
         if not self._group_allowed(event, group, trace):
             return
-        stamp = self._command_window_stamp()
+        stamp = self._command_window_stamp() if not trace["is_admin"] else None
         if stamp is not None:
             key = ((event.get_platform_id(), group), "typo", command_fingerprint(text))
             if key in self.command_recent:
