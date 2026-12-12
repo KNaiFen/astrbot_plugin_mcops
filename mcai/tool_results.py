@@ -57,11 +57,6 @@ def model_result(name, arguments, result, operation_id=None):
         if "operation_record" in data:
             details["operation"] = data["operation_record"]
         output = {"ok": False, "data": details, "error": error}
-        if data.get("load_tool"):
-            output["next_call"] = {
-                "name": "mc_tools",
-                "arguments": {"names": [data["load_tool"]]},
-            }
         if (
             operation_id
             and name != "mc_operation_read"
@@ -116,14 +111,19 @@ def model_result(name, arguments, result, operation_id=None):
         for row in data["items"]:
             body = row["body"]
             if probe == "metrics":
-                for key in ("worlds", "dimensions", "slow_tick_events", "state_events"):
-                    if isinstance(items := body.get(key), list) and len(items) > 8:
-                        body[key] = (
+                for field in (
+                    "worlds",
+                    "dimensions",
+                    "slow_tick_events",
+                    "state_events",
+                ):
+                    if isinstance(items := body.get(field), list) and len(items) > 8:
+                        body[field] = (
                             items[-8:]
-                            if key in ("slow_tick_events", "state_events")
+                            if field in ("slow_tick_events", "state_events")
                             else items[:8]
                         )
-                        body[f"{key}_total"] = len(items)
+                        body[f"{field}_total"] = len(items)
                         data["details"] = {
                             "job_id": data["job_id"],
                             "reference": "probe-result.json",
@@ -158,6 +158,16 @@ def model_result(name, arguments, result, operation_id=None):
             )
             next_args = {"job_id": data["job_id"], "after": data["cursor"]}
         else:
+            if name == "mc_jar" and data["status"] == "completed" and data["items"]:
+                body = data["items"][0]["body"]
+                for position in ("offset", "start_line"):
+                    if (next_position := body.get(f"next_{position}")) is not None:
+                        output["next_call"] = {
+                            "name": name,
+                            "arguments": {**arguments, position: next_position},
+                        }
+                        data["complete"] = False
+                        return output
             artifact = max(
                 (
                     row["body"]

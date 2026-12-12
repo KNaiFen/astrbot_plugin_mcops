@@ -57,11 +57,16 @@ def entry_name(value):
     return value
 
 
-def checked_entries(jar, *, bytes_left=JAR_BYTES, entries_left=JAR_ENTRIES):
+def checked_entries(
+    jar, *, bytes_left=JAR_BYTES, entries_left=JAR_ENTRIES, exclude=None
+):
     entries = jar.infolist()
     if len(entries) > entries_left or sum(i.file_size for i in entries) > bytes_left:
         raise ValueError("JAR 条目总数或解压后大小超过上限（100000 条、1 GiB）")
-    if len(jar.NameToInfo) != len(entries):
+    has_duplicates = len(jar.NameToInfo) != len(entries)
+    if exclude is not None:
+        entries = [item for item in entries if not exclude(item.filename)]
+    if has_duplicates:
         seen = set()
         for item in entries:
             if item.filename in seen:
@@ -95,9 +100,11 @@ def open_nested(jar, name):
 
 
 @contextmanager
-def open_jar(path, nested=None):
+def open_jar(path, nested=None, *, exclude=None):
+    if nested is not None and exclude is not None and exclude(nested):
+        raise ValueError("JAR 查询不允许读取敏感条目")
     with ZipFile(path) as jar:
-        entries = checked_entries(jar)
+        entries = checked_entries(jar, exclude=exclude)
         if nested is None:
             yield jar, entries
         else:
@@ -106,8 +113,9 @@ def open_jar(path, nested=None):
                     inner,
                     checked_entries(
                         inner,
-                        bytes_left=JAR_BYTES - sum(i.file_size for i in entries),
-                        entries_left=JAR_ENTRIES - len(entries),
+                        bytes_left=JAR_BYTES - sum(i.file_size for i in jar.infolist()),
+                        entries_left=JAR_ENTRIES - len(jar.infolist()),
+                        exclude=exclude,
                     ),
                 )
 
@@ -138,7 +146,7 @@ def class_names(args):
     return names
 
 
-def class_symbols(raw):
+def class_symbols(raw, *, declarations_only=False):
     offset = 0
 
     def take(size):
@@ -215,6 +223,8 @@ def class_symbols(raw):
     attributes()
     if offset != len(raw):
         raise ValueError("class 文件有多余字节")
+    if declarations_only:
+        return owner.replace("/", "."), symbols
     for slot, item in enumerate(pool):
         if item is None:
             continue
@@ -233,7 +243,7 @@ def class_symbols(raw):
     return owner.replace("/", "."), symbols
 
 
-def search_jar(path, args, limit):
+def search_jar(path, args, limit, *, cancelled=None, exclude=None):
     query = args["query"]
     if not query or not query.strip():
         raise ValueError("query 必须是非空字符串")
@@ -268,6 +278,8 @@ def search_jar(path, args, limit):
 
     def scan(jar, entries, nested):
         for item in entries:
+            if cancelled is not None and cancelled():
+                return
             name = item.filename
             if item.is_dir() or not fnmatchcase(name, glob):
                 continue
@@ -304,6 +316,8 @@ def search_jar(path, args, limit):
                 continue
             matched = False
             for kind, value, detail in symbols:
+                if cancelled is not None and cancelled():
+                    return
                 if not (hit := pattern.search(value)):
                     continue
                 result["total_hits"] += 1
@@ -326,24 +340,29 @@ def search_jar(path, args, limit):
             result["matched_entries"] += matched
 
     specified = args.get("nested_jar")
-    with open_jar(path, specified) as (jar, entries):
+    with open_jar(path, specified, exclude=exclude) as (jar, entries):
         if specified is not None:
             append("nested_jars", specified)
         scan(jar, entries, specified)
         if specified is None and args.get("include_nested", False):
-            bytes_left = JAR_BYTES - sum(i.file_size for i in entries)
-            entries_left = JAR_ENTRIES - len(entries)
+            bytes_left = JAR_BYTES - sum(i.file_size for i in jar.infolist())
+            entries_left = JAR_ENTRIES - len(jar.infolist())
             for item in entries:
+                if cancelled is not None and cancelled():
+                    break
                 name = item.filename
                 if item.is_dir() or not name.lower().endswith(".jar"):
                     continue
                 try:
                     with open_nested(jar, name) as inner:
                         files = checked_entries(
-                            inner, bytes_left=bytes_left, entries_left=entries_left
+                            inner,
+                            bytes_left=bytes_left,
+                            entries_left=entries_left,
+                            exclude=exclude,
                         )
-                        bytes_left -= sum(i.file_size for i in files)
-                        entries_left -= len(files)
+                        bytes_left -= sum(i.file_size for i in inner.infolist())
+                        entries_left -= len(inner.infolist())
                         append("nested_jars", name)
                         scan(inner, files, name)
                 except ValueError as error:

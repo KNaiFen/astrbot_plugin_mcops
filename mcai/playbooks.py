@@ -1,6 +1,6 @@
 """Workflow guidance loaded only when requested by the main agent."""
 
-MOD_REPAIR_GUIDE = """MOD源码修复：先核对故障、目标和素材。用mc_workspace pull从B取素材，用只读工作区能力核对结构与字节码；修改和构建在A端完成。独立测试服任务的工作区执行只需独立审核，安装制品后在本服验收。正式服任务的工作区执行仍须先批准多轮方案，搭建试服前与管理员对齐是否需真人实测。
+MOD_REPAIR_GUIDE = """MOD源码修复：先核对故障、目标和素材。实例内 JAR 条目、文本资源、类签名优先用 mc_query jar；symbols 提供声明和 JVM 描述符。需要反编译源码或修改补丁时，用 mc_workspace pull 从 B 取素材，在 A 工作区处理。独立测试服任务的工作区执行只需独立审核，安装制品后在本服验收。正式服任务的工作区执行仍须先批准多轮方案，搭建试服前与管理员对齐是否需真人实测。
 无源码时用 jar_search 和 jar_read 找类及配置，再用 decompile 阅读；遇混淆用 mapping_lookup 或带映射反编译，以 javap 和运行时符号表核对实际签名。重打包用 jar_patch，可通过 nested_jar 一次修补并回填内包；需要编译或改字节码时，经审核运行 exec，直接引用已校验的 $env:MCAI_WORKSPACE_JAVAC 和 $env:MCAI_WORKSPACE_ASM_CP。
 首次提案写清范围：隔离试服安装、启动、对比验证与后续正式服发布条件。获批后在原plan_id内继续，先打开试服托管窗口，用stage登记制品并经install_download部署验证。
 需要真人试玩时，试服就绪后用mc_say提供入口、测试目标与内部test_operation_id并等待；管理员试过通过后，用原反馈id作trial_feedback_id提交正式服发布，无需复问或固定措辞。纯服务端改动获任务管理员书面授权免真人进服并发布时，可用管理员本人/ainew原文（trial_feedback_id=report）或原反馈ID，仍须试服就绪并说明未测客户端握手；仅验证不发布则按目标结案。

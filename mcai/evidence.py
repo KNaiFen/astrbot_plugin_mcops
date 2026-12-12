@@ -4,7 +4,9 @@ import hashlib
 import json
 
 import nbtlib
+from jsonschema import ValidationError
 
+from .query_cli import QueryError, QueryHelp, parse_query
 from .tool_help import resolved_query
 from .tool_results import JOB_STATIC_FIELDS
 
@@ -236,6 +238,19 @@ def result_at(value, path):
     return value
 
 
+def wrapped_result_at(value, path, *prefixes):
+    try:
+        return path, result_at(value, path)
+    except ValueError:
+        for prefix in prefixes:
+            candidate = [*prefix, *path]
+            try:
+                return candidate, result_at(value, candidate)
+            except ValueError:
+                continue
+        raise
+
+
 def tool_evidence(source):
     tool, arguments = resolved_query(source)
     return {
@@ -253,18 +268,18 @@ def tool_evidence(source):
 
 
 def read_scope(source):
+    arguments = {
+        key: value
+        for key, value in source["arguments"].items()
+        if key not in ("offset", "view")
+    }
+    if source["tool"] == "mc_context_history" and "result_path" in source["result"]:
+        arguments["result_path"] = source["result"]["result_path"]
     return (
         source.get("instance"),
         source.get("directory"),
         source["tool"],
-        json.dumps(
-            {
-                key: value
-                for key, value in source["arguments"].items()
-                if key not in ("offset", "view")
-            },
-            sort_keys=True,
-        ),
+        json.dumps(arguments, sort_keys=True),
     )
 
 
@@ -576,7 +591,42 @@ def archive_evidence_view(value, budget=1200):
     return shrink(_compact_archive_value(value), max(32, budget))
 
 
-def review_evidence(sources, limit=4000, *, edges=0):
+def _is_targeted_evidence(source):
+    tool, args, raw = source["tool"], source["arguments"], source["result"]
+    if tool == "mc_query":
+        try:
+            tool, args = parse_query(args.get("argv", []))
+        except (QueryError, QueryHelp, ValidationError):
+            return False
+    text_body = isinstance(raw, dict) and any(
+        isinstance(raw.get(key), str) for key in ("text", "value", "content", "source")
+    )
+    selected = "result_path" in args and (
+        not isinstance(raw, (dict, list))
+        or text_body
+        and raw.get("view") != "summary"
+        or isinstance(raw, dict)
+        and "value" in raw
+        and raw.get("view") != "summary"
+    )
+    if tool in ("mc_context_history", "mc_artifact_read"):
+        return args.get("view") == "value" or "offset" in args or selected
+    if tool == "mc_workspace":
+        return args.get("mode") in ("read", "decompile") and (
+            text_body
+            or isinstance(raw, dict)
+            and any(isinstance(row.get("preview"), str) for row in raw.get("files", ()))
+        )
+    return (
+        tool == "mc_console_line"
+        or tool == "mc_files"
+        and args.get("mode") == "read"
+        or tool == "mc_operation_read"
+        and selected
+    )
+
+
+def review_evidence(sources, limit=4000, *, edges=0, targeted_limit=None):
     """Deduplicate evidence and keep bounded excerpts of narrowed text."""
 
     def project(value, budget):
@@ -628,6 +678,13 @@ def review_evidence(sources, limit=4000, *, edges=0):
     seen, ranges, result = {}, {}, []
     for source in sources:
         raw = source["result"]
+        item_limit = (
+            targeted_limit
+            if targeted_limit
+            and targeted_limit > limit
+            and _is_targeted_evidence(source)
+            else limit
+        )
         identity = hashlib.sha256(
             json.dumps(raw, sort_keys=True, ensure_ascii=False).encode()
         ).hexdigest()
@@ -637,12 +694,16 @@ def review_evidence(sources, limit=4000, *, edges=0):
             source["tool"],
             identity,
         )
-        row = {**source, "result": project(raw, limit)}
-        if target in seen:
-            row["result"] = {"same_as": seen[target]}
-        elif (
+        projected = project(raw, item_limit)
+        row = {**source, "result": projected}
+        prior = seen.get(target)
+        if prior and (prior[1] or prior[2] >= item_limit):
+            row["result"] = {"same_as": prior[0]}
+            result.append(row)
+            continue
+        if (
             isinstance(raw, dict)
-            and "text" in raw
+            and isinstance(raw.get("text"), str)
             and source["tool"]
             in ("mc_artifact_read", "mc_context_history", "mc_console_line")
         ):
@@ -676,7 +737,7 @@ def review_evidence(sources, limit=4000, *, edges=0):
                         {"offset": a, "end": b, "value": None} for a, b in segments
                     ],
                 }
-                remaining = limit - len(json.dumps(projection, ensure_ascii=False))
+                remaining = item_limit - len(json.dumps(projection, ensure_ascii=False))
                 for index, (a, b) in enumerate(segments):
                     if remaining < 0:
                         break
@@ -690,7 +751,13 @@ def review_evidence(sources, limit=4000, *, edges=0):
                     )
                 if remaining >= 0:
                     row["result"] = projection
-            previous.append((start, end, source["evidence_id"], raw["text"]))
-        seen[target] = source["evidence_id"]
+            if row["result"] is raw and not raw.get("truncated"):
+                previous.append((start, end, source["evidence_id"], raw["text"]))
+            elif row["result"] is not projected:
+                for segment in row["result"]["segments"]:
+                    a, b, value = segment["offset"], segment["end"], segment["value"]
+                    if value == raw["text"][a - start : b - start]:
+                        previous.append((a, b, source["evidence_id"], value))
+        seen[target] = (source["evidence_id"], row["result"] is raw, item_limit)
         result.append(row)
     return result

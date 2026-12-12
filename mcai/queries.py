@@ -6,14 +6,30 @@ import io
 import json
 import os
 import re
+import tempfile
 import zlib
 from collections import deque
 from contextlib import closing
-from pathlib import Path, PureWindowsPath
+from fnmatch import fnmatchcase
+from pathlib import Path, PurePosixPath, PureWindowsPath
+from zipfile import BadZipFile
+
+from jsonschema import ValidationError, validate
 
 from .evidence import json_size
 from .paths import resolve_file
 from .text_files import BOMS, patch_text
+from .tool_schemas import QUERY_TOOLS
+from .workspace_jar import (
+    MIB,
+    binary_entry,
+    class_names,
+    class_symbols,
+    find_entry,
+    is_text,
+    open_jar,
+    search_jar,
+)
 
 MAX_FIND_FILES = 10_000
 IGNORED_SCAN_DIRS = frozenset(
@@ -94,11 +110,45 @@ LOG_MAX_LINE_CHARS = 120_000
 LOG_MAX_EVENT_BYTES = 256_000
 LOG_MAX_GROUPS = 1000
 LOG_RESULT_BYTES = 4 * 1024 * 1024
+LOG_SESSION_MAX_FILES = 128
+LOG_SESSION_MAX_LINES = 2_000_000
+LOG_SESSION_MAX_BYTES = 256 * 1024 * 1024
+LOG_SESSION_ARCHIVE = re.compile(r"(\d{4}-\d\d-\d\d).*\.log(?:\.gz)?$", re.I)
+LOG_SESSION_PAPER = re.compile(r"^\[(?P<time>\d\d:\d\d:\d\d)(?= INFO\]: )")
+LOG_SESSION_MESSAGE = re.compile(
+    r"(?:\]? \[Server thread/INFO\](?: \[[^\]\r\n]+\])*| INFO\]): "
+    r"(?:(?P<player>[A-Za-z0-9_]{1,32}) (?P<event>joined|left) the game|"
+    r"Stopping (?:the )?server)$"
+)
+LOG_SESSION_MARKERS = (
+    "joined the game",
+    "left the game",
+    "Stopping the server",
+    "Stopping server",
+)
 LOG_LIMIT_NOTE = "日志事件或去重分组数量过多，本次扫描已达上限；以上结果为截断前统计，请缩小时间范围或文件名后分批排查。"
 
 
 class _LogSourceLimit(Exception):
     pass
+
+
+class _SessionLogInput(io.RawIOBase):
+    def __init__(self, stream, scan):
+        self.stream, self.scan = stream, scan
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        available = LOG_SESSION_MAX_BYTES - self.scan["bytes"]
+        if not available:
+            if self.stream.read(1):
+                raise _LogSourceLimit
+            return 0
+        size = self.stream.readinto(memoryview(buffer)[:available])
+        self.scan["bytes"] += size
+        return size
 
 
 class _LogSnapshot(io.RawIOBase):
@@ -226,6 +276,166 @@ def is_sensitive_path(raw):
         if SENSITIVE_NAME_RE.fullmatch(cleaned) or SENSITIVE_NAME_RE.fullmatch(stem):
             return True
     return False
+
+
+def jar_rows(directory, args, cancelled):
+    options = {
+        key: value
+        for key, value in args.items()
+        if key
+        not in (
+            "expected_directory",
+            "environment",
+            "production_instance",
+            "exclude_sensitive",
+            "declarations_only",
+        )
+    }
+    try:
+        validate(options, QUERY_TOOLS["mc_jar"][1])
+    except ValidationError as error:
+        raise ValueError(f"JAR 查询参数错误：{error.message}") from error
+    root = Path(directory).resolve()
+    path = resolve_file(root, options["path"])
+    nested = options.get("nested_jar")
+    if any(
+        is_sensitive_path(value)
+        for value in (
+            options["path"],
+            path.relative_to(root).as_posix(),
+            nested,
+            options.get("entry"),
+        )
+    ):
+        raise ValueError("JAR 查询不允许读取敏感路径或条目")
+    if path.suffix.lower() not in (".jar", ".zip") or Path(
+        options["path"]
+    ).suffix.lower() not in (".jar", ".zip"):
+        raise ValueError("JAR 查询仅支持 .jar 或 .zip 文件")
+    if cancelled():
+        return
+    mode = options["mode"]
+    try:
+        if mode == "search":
+            result = search_jar(
+                path,
+                options,
+                options.get("limit", 50),
+                cancelled=cancelled,
+                exclude=is_sensitive_path,
+            )
+            if not cancelled():
+                yield result
+            return
+        with open_jar(path, nested, exclude=is_sensitive_path) as (jar, entries):
+            budget = 6800
+            if mode == "list":
+                offset, limit = options.get("offset", 0), options.get("limit", 100)
+                glob = options.get("glob", "*")
+                items, skipped = [], 0
+                next_offset = None
+                for item in entries:
+                    if cancelled():
+                        return
+                    if item.is_dir() or not fnmatchcase(item.filename, glob):
+                        continue
+                    if skipped < offset:
+                        skipped += 1
+                        continue
+                    row = {"name": item.filename[:1024], "bytes": item.file_size}
+                    if len(item.filename) > 1024:
+                        row["name_truncated"] = True
+                    size = len(json.dumps(row, ensure_ascii=False)) + 2
+                    if items and (len(items) >= limit or size > budget):
+                        next_offset = offset + len(items)
+                        break
+                    items.append(row)
+                    budget -= size
+                yield {
+                    "entries": items,
+                    "next_offset": next_offset,
+                    "truncated": next_offset is not None,
+                }
+            elif mode == "read":
+                name = options["entry"]
+                item = find_entry(jar, name)
+                if binary_entry(name):
+                    raise ValueError(f"JAR 条目是二进制文件：{name}")
+                if item.file_size > 8 * MIB:
+                    raise ValueError(f"JAR 文本条目超过 8 MiB：{name}")
+                try:
+                    contents = jar.read(item).decode("utf-8-sig")
+                except UnicodeDecodeError as error:
+                    raise ValueError(f"JAR 条目不是 UTF-8 文本：{name}") from error
+                if not is_text(contents):
+                    raise ValueError(f"JAR 条目是二进制文件：{name}")
+                lines = contents.splitlines()
+                start = options.get("start_line", 1)
+                end = min(len(lines), start - 1 + options.get("line_count", 200))
+                result = []
+                for index in range(start - 1, end):
+                    if cancelled():
+                        return
+                    line = lines[index]
+                    # Clip long lines and keep their line number addressable.
+                    if len(line) > 1000:
+                        line = line[:1000] + "…[行已截断]"
+                    size = len(json.dumps(line, ensure_ascii=False)) + 2
+                    if result and size > budget:
+                        break
+                    result.append(line)
+                    budget -= size
+                next_line = start + len(result)
+                yield {
+                    "entry": name,
+                    "start_line": start,
+                    "lines": result,
+                    "next_start_line": next_line if next_line <= len(lines) else None,
+                }
+            else:
+                declarations_only = args.get("declarations_only", False) or args.get(
+                    "exclude_sensitive", False
+                )
+                for name in class_names(options):
+                    if cancelled():
+                        return
+                    entry = name.replace(".", "/") + ".class"
+                    if is_sensitive_path(entry):
+                        raise ValueError("JAR 查询不允许读取敏感条目")
+                    item = find_entry(jar, entry)
+                    if item.file_size > 16 * MIB:
+                        raise ValueError(f"单个 class 超过 16 MiB：{name}")
+                    owner, symbols = class_symbols(
+                        jar.read(item), declarations_only=declarations_only
+                    )
+                    declarations, constants = [], []
+                    truncated = False
+                    for kind, value, detail in symbols:
+                        if cancelled():
+                            return
+                        declaration = kind in (
+                            "class",
+                            "super_class",
+                            "interface",
+                            "field",
+                            "method",
+                        )
+                        row = {"kind": kind, "value": value[:400], "detail": detail}
+                        size = len(json.dumps(row, ensure_ascii=False)) + 2
+                        if size > budget or not declaration and len(constants) >= 20:
+                            truncated = True
+                            continue
+                        truncated |= len(value) > 400
+                        budget -= size
+                        (declarations if declaration else constants).append(row)
+                    yield {
+                        "class_name": owner[:240],
+                        "declarations": declarations,
+                        **({} if declarations_only else {"constant_pool": constants}),
+                        "truncated": truncated or len(owner) > 240,
+                    }
+    except BadZipFile as error:
+        raise ValueError(f"JAR 或 ZIP 归档已损坏：{options['path']}") from error
 
 
 def redact_private_key_line(line, hidden):
@@ -610,6 +820,297 @@ def log_scan_summary(scan, scanned_events, unique_groups_total=0, omitted_groups
             if "truncated_reason" in scan
             else {}
         ),
+    }
+
+
+def _session_log_candidates(directory, args, start, end, cancelled):
+    pattern = args.get("pattern", "logs/*.log*").replace("\\", "/")
+    parts = PurePosixPath(pattern).parts
+    if (
+        PureWindowsPath(pattern).anchor
+        or ":" in pattern
+        or any(not part.rstrip(" .") for part in pattern.split("/"))
+    ):
+        raise ValueError("日志 glob 必须位于 logs/ 目录内")
+    if len(parts) == 1 and re.fullmatch(r"[^/]*\.log[^/]*", pattern, re.I):
+        pattern = "logs/**/" + pattern
+    elif len(parts) < 2 or parts[0].lower() != "logs":
+        raise ValueError("日志 glob 必须位于 logs/ 目录内")
+    candidates = []
+    for path in find_files(
+        directory, pattern, exclude_sensitive=args.get("exclude_sensitive", False)
+    ):
+        if cancelled():
+            return []
+        if not path.is_relative_to(directory / "logs"):
+            raise ValueError("日志文件必须位于 logs/ 目录内")
+        archive = LOG_SESSION_ARCHIVE.fullmatch(path.name)
+        if "pattern" not in args and not archive and path.name.lower() != "latest.log":
+            continue
+        date = dt.date.fromisoformat(archive[1]) if archive else None
+        if (
+            date
+            and not start.date().toordinal() - 1
+            <= date.toordinal()
+            <= end.date().toordinal() + 1
+        ):
+            continue
+        modified = dt.datetime.fromtimestamp(path.stat().st_mtime).date()
+        suffix = (
+            re.search(r"-(\d+)\.log(?:\.gz)?$", path.name[10:], re.I) if date else None
+        )
+        candidates.append(
+            (date or modified, int(suffix[1]) if suffix else 0, path, date)
+        )
+    return sorted(
+        candidates, key=lambda item: (item[0], item[3] is None, item[1], item[2])
+    )
+
+
+def _scan_session_log(
+    path, archive_date, modified, encoding, scan, cancelled, observe, transition
+):
+    # Without a dated header, latest.log is anchored by its last day, not its first.
+    date = archive_date
+    day = 0
+    first = previous = None
+    with (
+        shared_binary(path) as raw,
+        closing(
+            gzip.GzipFile(fileobj=raw) if path.suffix.lower() == ".gz" else raw
+        ) as binary,
+        io.TextIOWrapper(
+            io.BufferedReader(_SessionLogInput(binary, scan)), encoding=encoding
+        ) as stream,
+        tempfile.SpooledTemporaryFile(
+            max_size=512 * 1024, mode="w+t", encoding="ascii"
+        ) as undated,
+    ):
+
+        def flush(anchor):
+            if first is not None:
+                observe(anchor + dt.timedelta(seconds=first))
+                observe(anchor + dt.timedelta(seconds=day * 86400 + previous))
+            undated.seek(0)
+            for line in undated:
+                if cancelled():
+                    return
+                seconds, player, event = line.split()
+                transition(anchor + dt.timedelta(seconds=float(seconds)), player, event)
+
+        while not cancelled():
+            try:
+                line = stream.readline(LOG_MAX_LINE_CHARS + 1)
+            except _LogSourceLimit:
+                scan["truncated_reason"] = "scan_bytes"
+                return
+            if not line:
+                if date is None:
+                    anchor = dt.datetime.combine(
+                        modified - dt.timedelta(days=day), dt.time()
+                    )
+                    flush(anchor)
+                return
+            if (
+                scan["scanned_lines"] >= LOG_SESSION_MAX_LINES
+                or len(line) > LOG_MAX_LINE_CHARS
+            ):
+                scan["truncated_reason"] = (
+                    "scan_lines"
+                    if scan["scanned_lines"] >= LOG_SESSION_MAX_LINES
+                    else "line_size"
+                )
+                return
+            scan["scanned_lines"] += 1
+            dated_header = LOG_HEADER.match(line)
+            header = dated_header or LOG_SESSION_PAPER.match(line)
+            if not header:
+                continue
+            try:
+                clock = dt.time.fromisoformat(header["time"])
+                explicit = (
+                    dt.date.fromisoformat(header["iso"])
+                    if dated_header and header["iso"]
+                    else dt.date(
+                        int(header["year"]), int(header["month"]), int(header["day"])
+                    )
+                    if dated_header and header["year"]
+                    else None
+                )
+            except ValueError:
+                continue
+            seconds = (
+                clock.hour * 3600
+                + clock.minute * 60
+                + clock.second
+                + clock.microsecond / 1e6
+            )
+            rollover = previous is not None and previous - seconds > 12 * 3600
+            if explicit is not None:
+                if date is None:
+                    flush(
+                        dt.datetime.combine(
+                            explicit - dt.timedelta(days=day + rollover), dt.time()
+                        )
+                    )
+                date = explicit
+            elif rollover:
+                if date is None:
+                    day += 1
+                else:
+                    date += dt.timedelta(days=1)
+            first = seconds if first is None else first
+            previous = seconds
+            if date is not None:
+                timestamp = dt.datetime.combine(date, clock)
+                observe(timestamp)
+            if not any(marker in line for marker in LOG_SESSION_MARKERS):
+                continue
+            if match := LOG_SESSION_MESSAGE.fullmatch(
+                line.rstrip("\r\n"), header.end()
+            ):
+                player, event = match["player"] or "-", match["event"] or "stop"
+                if date is None:
+                    undated.write(f"{day * 86400 + seconds} {player} {event}\n")
+                else:
+                    transition(timestamp, player, event)
+
+
+def log_sessions(directory, args, cancelled):
+    """Summarize only complete, observed login sessions; never infer missing ends."""
+
+    def local_time(value):
+        moment = dt.datetime.fromisoformat(value)
+        return moment.astimezone().replace(tzinfo=None) if moment.tzinfo else moment
+
+    hours, top = args.get("hours", 72), args.get("top", 20)
+    player = args.get("player")
+    if not 1 <= hours <= 720 or not 1 <= top <= 100:
+        raise ValueError("hours 须为 1–720，top 须为 1–100")
+    if player is not None and not re.fullmatch(r"[A-Za-z0-9_]{1,32}", player):
+        raise ValueError("player 须为精确游戏 ID")
+    end = local_time(args["end_time"]) if "end_time" in args else dt.datetime.now()
+    start = (
+        local_time(args["start_time"])
+        if "start_time" in args
+        else end - dt.timedelta(hours=hours)
+    )
+    if not dt.timedelta(0) < end - start <= dt.timedelta(days=30):
+        raise ValueError("日志会话时间窗须大于 0 且不超过 30 天")
+    encoding = args.get("encoding", "utf-8")
+    codecs.lookup(encoding)
+    directory = Path(directory).resolve()
+    scan = {"bytes": 0, "scanned_files": 0, "scanned_lines": 0}
+    earliest = latest = None
+    stops = 0
+    totals, online, sessions = {}, {}, []
+
+    def observe(timestamp):
+        nonlocal earliest, latest
+        earliest = timestamp if earliest is None else min(earliest, timestamp)
+        latest = timestamp if latest is None else max(latest, timestamp)
+
+    def close(name, timestamp, reason):
+        row = totals[name]
+        joined = online.pop(name, None)
+        if joined is None or timestamp < joined:
+            row["unpaired_leaves"] += 1
+            if joined is not None:
+                online[name] = joined
+            return
+        seconds = int((timestamp - joined).total_seconds())
+        row["total_seconds"] += seconds
+        row["closed_sessions"] += 1
+        if name == player and len(sessions) < 100:
+            sessions.append(
+                {
+                    "start": joined.isoformat(),
+                    "end": timestamp.isoformat(),
+                    "seconds": seconds,
+                    "ended_by": reason,
+                }
+            )
+
+    def transition(timestamp, name, event):
+        nonlocal stops
+        if not start <= timestamp <= end:
+            return
+        if event == "stop":
+            stops += 1
+            for name in list(online):
+                close(name, timestamp, "server_stop")
+            return
+        row = totals.setdefault(
+            name,
+            {
+                "player": name,
+                "total_seconds": 0,
+                "closed_sessions": 0,
+                "open_sessions": 0,
+                "unpaired_joins": 0,
+                "unpaired_leaves": 0,
+            },
+        )
+        if event == "joined":
+            row["unpaired_joins"] += int(name in online)
+            online[name] = timestamp
+        else:
+            close(name, timestamp, "leave")
+
+    for modified, _, path, date in _session_log_candidates(
+        directory, args, start, end, cancelled
+    ):
+        if cancelled():
+            return
+        if scan["scanned_files"] >= LOG_SESSION_MAX_FILES:
+            scan["truncated_reason"] = "scan_files"
+            break
+        scan["scanned_files"] += 1
+        _scan_session_log(
+            path, date, modified, encoding, scan, cancelled, observe, transition
+        )
+        if scan.get("truncated_reason"):
+            break
+    if cancelled():
+        return
+    for name in online:
+        totals[name]["open_sessions"] += 1
+        totals[name]["unpaired_joins"] += 1
+    covered = earliest is not None and earliest <= end and latest >= start
+    ranked = sorted(
+        totals.values()
+        if player is None
+        else [totals[player]]
+        if player in totals
+        else [],
+        key=lambda row: (-row["total_seconds"], row["player"]),
+    )
+    yield {
+        "kind": "summary",
+        "window_start": start.isoformat(),
+        "window_end": end.isoformat(),
+        "coverage_start": max(start, earliest).isoformat() if covered else None,
+        "coverage_end": min(end, latest).isoformat() if covered else None,
+        **{key: value for key, value in scan.items() if key != "bytes"},
+        "partial": "truncated_reason" in scan,
+        "server_stops": stops,
+        "players_total": len(totals),
+        "top": ranked[:top],
+        **{
+            field: sum(row[field] for row in ranked)
+            for field in ("open_sessions", "unpaired_joins", "unpaired_leaves")
+        },
+        **(
+            {
+                "player": player,
+                "sessions": sessions,
+                "omitted_sessions": (ranked[0]["closed_sessions"] if ranked else 0)
+                - len(sessions),
+            }
+            if player is not None
+            else {}
+        ),
+        "note": "基于日志上下线与停服记录，时长含挂机；仅累计窗内完整配对的会话，未闭合不补算。覆盖起止仅表示可见日志范围，中间可能缺测。",
     }
 
 

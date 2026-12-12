@@ -721,6 +721,18 @@ class MCAI(Star):
         ack_task = asyncio.create_task(self.acknowledge_ask(event, identity))
         cancelled = False
         try:
+            group = event.get_group_id()
+            access = self.monitor_service.group_sharing.resolve(
+                raw_scope_id=event.unified_msg_origin,
+                group_id=group,
+                platform_id=event.get_platform_id(),
+            )
+
+            async def trend_reader(instance_name, **options):
+                return await self.trend_service.player_summary(
+                    access.data_scope_id, instance_name, **options
+                )
+
             answer = await answer_question(
                 self.tasks,
                 client,
@@ -730,6 +742,7 @@ class MCAI(Star):
                 is_admin=is_admin,
                 max_steps=self.config.get("ask_max_steps"),
                 timeout_seconds=self.config.get("ask_timeout_seconds"),
+                trend_reader=trend_reader,
             )
             text = space_commands("「只读问答」：" + answer)
             trace_event(self.store, "ask_answer", task=identity, reply=text)

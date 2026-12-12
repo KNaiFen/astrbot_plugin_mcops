@@ -1,6 +1,6 @@
 """Task-sized tool guidance, loaded with the corresponding callable contract."""
 
-from .tool_schemas import BASE_TOOLS, TOOLS
+from .tool_schemas import TOOLS
 
 EXAMPLES = {
     "mc_instances": {},
@@ -132,8 +132,11 @@ GUIDANCE = {
     "同一提案可继承启动游标。TCP只证明本机端口连接；file验证语法，text/NBT核对目标值。"
     '\n配置解析：mc_verify {"checks":[{"kind":"file","path":"config/settings.toml","format":"toml"}]}'
     '\n端口检查：mc_verify {"checks":[{"kind":"tcp","port":25565}]}',
-    "mc_query": "内存趋势用diagnostics memory-trend，按next_call静默续读。堆转储先用process或jvm核对PID与诊断盘空间，"
-    "取得明确同意后用heap-dump --admin-feedback-id，顶层evidence_ids引用已结算诊断结果供审核。",
+    "mc_query": "实例内 JAR 条目、文本资源与类签名优先用 jar；symbols 返回声明与 JVM 描述符，反编译源码或修改补丁用 mc_workspace。"
+    "内存趋势用diagnostics memory-trend，按next_call静默续读。堆转储先用process或jvm核对PID与诊断盘空间，"
+    "取得明确同意后用heap-dump --admin-feedback-id，顶层evidence_ids引用已结算诊断结果供审核。"
+    "查玩家在线时长用 logs sessions --hours 72 --top 20；加 --player 精确游戏ID查看明细。"
+    "只统计已配对的会话（含挂机），报告应说明缺失或截断范围。",
     "mc_console_send": "commands即使只有一条也用数组。已验证测试目标（独立测试服或隔离试服）的整批白名单只读命令免审，其余独立审核；status=sent只确认已发送，"
     "沿返回next_call读取实际输出，不能据此宣称命令效果已达成。修改、启停与保存提交mc_propose。",
     "mc_console_read": "session_id和cursor取本次真实返回值。pending_reads可能同时含多条长行和下一事件页；"
@@ -163,14 +166,6 @@ def tool_help(name):
         ),
         "example": {"name": name, "arguments": EXAMPLES[name]},
     }
-
-
-def tool_catalog():
-    return "\n".join(
-        f"- {name}：{description.split('。')[0]}"
-        for name, description, _ in TOOLS
-        if name not in BASE_TOOLS
-    )
 
 
 def resolved_query(record):

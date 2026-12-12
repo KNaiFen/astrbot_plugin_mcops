@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import re
+from collections import Counter
 from pathlib import PurePosixPath
 from posixpath import normpath
 
@@ -410,8 +411,10 @@ def plan_sections(plan):
             )
             scripts.append(f"{script_header}\n{approval_excerpt(step['script'])}")
         elif kind == "verify":
+            checks = Counter(verify_check_text(check) for check in step["checks"])
             detail = "验证：" + "；".join(
-                verify_check_text(check) for check in step["checks"]
+                f"{label}（{count} 项）" if count > 1 else label
+                for label, count in checks.items()
             )
         elif kind == "restore":
             detail = f"恢复备份 {step['backup']}；覆盖：" + "、".join(

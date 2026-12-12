@@ -1412,6 +1412,14 @@ async def fit_history(
                 reason=str(error),
             )
 
+        timeout_shrinks = 0
+
+        async def shrink_after_timeouts(error):
+            nonlocal timeout_shrinks
+            if len(selected) > 1 and timeout_shrinks < 4:
+                await shrink(error)
+                timeout_shrinks += 1
+
         def build_summary_provider(slot_provider):
             slot_responses = is_responses_provider(slot_provider)
             wrapped = request_provider(slot_provider)
@@ -1547,6 +1555,7 @@ async def fit_history(
                     3,
                     pause_on_error=True,
                     recover_context=lambda err, _active: shrink(err),
+                    on_consecutive_timeout=shrink_after_timeouts,
                     check_stop=True,
                     summary=True,
                     failover=failover,
@@ -1570,6 +1579,9 @@ async def fit_history(
                     1 if archive else 3,
                     pause_on_error=not archive,
                     recover_context=shrink,
+                    on_consecutive_timeout=shrink_after_timeouts
+                    if not archive
+                    else None,
                     check_stop=not archive,
                     summary=True,
                 )

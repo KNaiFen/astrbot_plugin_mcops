@@ -143,6 +143,35 @@ def occupies_instance(job):
     return job["state"] not in ("done", "stopped") or job.get("cancel_pending", False)
 
 
+def occupancy_message(other, group):
+    prefix = "该服务端已有进行中的排障任务"
+    if not group or other.get("group") != group:
+        return prefix + "（由其他会话占用），请等待其结束后重试"
+    name, state = other["name"], other["state"]
+    prefix += f"「{name}」"
+    if state in ("done", "stopped"):
+        return prefix + "（正在清理收尾中，请稍候重试）"
+    if state == "waiting":
+        if plan := other.get("plan"):
+            code = plan["approval_code"]
+            return (
+                prefix + f"（等待批准方案，短码 {code}），可发 “/aiapply {code}” 批准、"
+                f"“/aisay {name} 内容” 补充，或确认结束后由管理员发 “/aidone {name}” / “/aistop {name}” 释放"
+            )
+        return (
+            prefix + f"（等待回复或验收），可发 “/aisay {name} 内容” 补充，"
+            f"或由管理员发 “/aidone {name}” 验收释放 / “/aistop {name}” 中止释放"
+        )
+    if state == "paused":
+        return (
+            prefix + f"（已暂停），可用 “/airesume {name}” 续接或 “/aistop {name}” 释放"
+        )
+    return (
+        prefix
+        + f"（正在执行中），可用 “/aistatus {name}” 查看进度或 “/aisay {name} 内容” 补充"
+    )
+
+
 def brief_from_archive(text):
     title = re.search(r"(?m)^\s*-\s*标题[：:]\s*([^\n]+)", text)
     section = re.search(r"(?m)^###\s+结论与适用条件\s*$", text)
@@ -1355,12 +1384,8 @@ class Tasks:
         if mode == "fast" and name is None:
             name = self.next_fast_name(group)
         self.check_create(group, name)
-        if entry and any(
-            job.get("directory") == entry["canonical_directory"]
-            and occupies_instance(job)
-            for job in self.jobs.values()
-        ):
-            raise ValueError("该服务端已有进行中的排障任务")
+        if entry and (other := self._occupier(entry["canonical_directory"], task_id)):
+            raise ValueError(occupancy_message(other, group))
         ready = bool(report or attachments)
         non_admin_quote = quoted_origin is not None and not quoted_origin.get(
             "is_admin", False
@@ -1429,13 +1454,36 @@ class Tasks:
             )
         return job
 
-    async def instances(self):
-        return self._with_occupancy(await self.client.request("GET", "/instances"))
+    def _occupier(self, directory, exclude=None):
+        return next(
+            (
+                other
+                for other in self.jobs.values()
+                if other["id"] != exclude
+                and other.get("directory") == directory
+                and occupies_instance(other)
+            ),
+            None,
+        )
 
-    def _with_occupancy(self, entries):
-        occupied = {directory for directory, _ in self.active_instances()}
+    async def instances(self, group=None):
+        return self._with_occupancy(
+            await self.client.request("GET", "/instances"), group=group
+        )
+
+    def _with_occupancy(self, entries, *, group=None):
         for item in entries:
-            item["occupied"] = item["canonical_directory"] in occupied
+            other = self._occupier(item["canonical_directory"])
+            item["occupied"] = other is not None
+            if other and group and other.get("group") == group:
+                item["occupied_by"] = {
+                    "task": other["name"],
+                    "state": other["state"],
+                    "cleaning": other["state"] in ("done", "stopped"),
+                    "has_plan": bool(other.get("plan")),
+                }
+            else:
+                item.pop("occupied_by", None)
         return entries
 
     async def instances_snapshot(self, *, timeout=2.0):
@@ -1477,7 +1525,7 @@ class Tasks:
             raise ValueError("实例不存在，请先 mc_instances 识别目标")
         if not entry.get("selectable", True):
             raise ValueError("实例已待移除，不能绑定新任务")
-        for job in self.jobs.values():
+        for job in tuple(self.jobs.values()):
             if job.get("directory") == entry["canonical_directory"] and (
                 job.get("cancel_pending") or job.get("cleanup", {}).get("pending")
             ):
@@ -1507,13 +1555,8 @@ class Tasks:
                     raise ValueError(
                         "本任务已提交修复，不能更换服务端，请为其他服务端创建新任务"
                     )
-                if any(
-                    other["id"] != job["id"]
-                    and other.get("directory") == directory
-                    and occupies_instance(other)
-                    for other in self.jobs.values()
-                ):
-                    raise ValueError("该服务端已有进行中的排障任务，请向原任务补充反馈")
+                if other := self._occupier(directory, job["id"]):
+                    raise ValueError(occupancy_message(other, job.get("group")))
                 if control := self.store.get("web_control", directory):
                     result = await self.web_control_status(control)
                     if result is None or result["status"] in ("pending", "running"):
@@ -3091,12 +3134,14 @@ class Tasks:
             self.save(job)
 
     async def run(self, job):
-        retried_without_tools = False
+        idle_rounds = auto_continuations = 0
+        feedback_count = len(job.get("feedback", []))
         try:
             async with self.create_lock:
                 pass  # Registration in workers prevents a save until this run ends.
             while not job["stop_requested"] and job["state"] != "paused":
                 if job["state"] == "applying":
+                    idle_rounds = auto_continuations = 0
                     if not hasattr(
                         self.agent, "prepare_apply"
                     ) or await self.agent.prepare_apply(self, job):
@@ -3352,17 +3397,16 @@ class Tasks:
                     self.cancel_wakeup(job, reason="running", save=False)
                     job["state"] = "running"
                     self.save(job)
-                called_tool = await self.agent.run(self, job)
+                hit_max_steps = await self.agent.run(self, job)
                 if job["state"] == "paused" or job["stop_requested"]:
                     break
                 if job["state"] == "applying":
-                    retried_without_tools = False
                     continue
                 if job["plan"] and not job["pending"]:
                     break
+                if job["state"] == "waiting" and not job["pending"]:
+                    break
                 if not job["pending"]:
-                    if job["state"] == "waiting":
-                        break
                     while (
                         job.get("background")
                         and not job["pending"]
@@ -3372,29 +3416,31 @@ class Tasks:
                         await self.settle_background(job, wait_seconds=0.5)
                         if job.get("background") and not job["pending"]:
                             await asyncio.sleep(0.5)
-                    if (
-                        not job["pending"]
-                        and not job["stop_requested"]
-                        and job["state"] != "paused"
-                    ):
-                        if not self.active_plan(job):
-                            break
-                        if called_tool is False and retried_without_tools:
-                            self.message(
-                                job,
-                                f"多轮方案尚未结束，自动续接未能推进，当前已暂停自动排查（等待指示后继续）。可用 “/aisay {job['name']} 内容” 补充或指定下一步。",
-                                job["admin"],
-                            )
-                            break
-                        retried_without_tools = called_tool is False
+                if job["stop_requested"] or job["state"] == "paused":
+                    break
+                new_feedback_count = len(job.get("feedback", []))
+                if new_feedback_count != feedback_count:
+                    feedback_count = new_feedback_count
+                    idle_rounds = auto_continuations = 0
+                elif self.active_plan(job):
+                    auto_continuations += 1
+                    idle_rounds = 0 if hit_max_steps else idle_rounds + 1
+                    if idle_rounds >= 2 or auto_continuations >= 4:
+                        self.message(
+                            job,
+                            f"多轮方案尚未结束，自动续接未能推进，当前已暂停自动排查（等待指示后继续）。可用 “/aisay {job['name']} 内容” 补充或指定下一步。",
+                            job["admin"],
+                        )
+                        break
+                    if idle_rounds == 1 or not job["pending"]:
                         job["pending"].append(
                             {
                                 "sender": "system",
-                                "text": "已批准的多轮方案仍在执行。请结合实际结果继续查询或提交下一批；达到完成条件后使用mc_plan_finish结束方案，确实缺少用户信息才用mc_say等待。",
+                                "text": "已批准的多轮方案仍在执行。若需等待长耗时后台或服内进度，请调用 mc_sleep 预约复查，不要反复读日志空转；若证据足够请提交下一批 mc_propose，达到完成条件请调用 mc_plan_finish，缺信息请调用 mc_say。",
                             }
                         )
-                        continue
-                retried_without_tools = False
+                if not job["pending"]:
+                    break
                 job["plan"] = None
             if job["state"] != "paused":
                 job["state"] = (

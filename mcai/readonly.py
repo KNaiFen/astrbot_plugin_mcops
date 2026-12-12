@@ -51,11 +51,18 @@ from .agent_runtime import (
 from .astrbot_agent import McTool, McToolSet
 from .client import RemoteError
 from .queries import PRIVATE_KEY_RE, is_sensitive_path
-from .query_cli import QueryHelp, parse_query, query_argv, query_operation
+from .query_cli import (
+    QueryHelp,
+    parse_query,
+    query_argv,
+    query_compat_result,
+    query_operation,
+    query_upgrade_message,
+)
 from .tool_arguments import arguments_for, model_continuations
 from .tool_help import tool_help
 from .tool_results import model_result
-from .tool_schemas import QUERY_TOOLS, TOOLS
+from .tool_schemas import QUERY_TOOLS, STRING, TOOLS, contract
 from .tracing import trace_event, traced_provider
 
 ASK_STEPS = 10
@@ -63,6 +70,19 @@ ASK_TIMEOUT = 180
 ASK_RETRY_ATTEMPTS = 3
 ASK_RETRY_MAX_DELAY = 10.0
 ASK_RESULT_CHAR_LIMIT = 12_000
+TREND_DESCRIPTION = (
+    "查询所选服在本群监控中的历史在线人数。默认最近24小时；可用 hours（1–720）"
+    "或 start_time、end_time 指定 ISO 时间窗（最长30天，按北京时间）；"
+    "interval_minutes 可指定分桶间隔，结果最多72桶。均值只按有效观测加权，缺测不计为零。"
+)
+TREND_CONTRACT = contract(
+    {
+        "hours": {"type": "integer", "minimum": 1, "maximum": 720},
+        "start_time": STRING,
+        "end_time": STRING,
+        "interval_minutes": {"type": "integer", "minimum": 1, "maximum": 43200},
+    }
+)
 ACTIVE = ("pending", "running")
 BACKEND_ERRORS = (aiohttp.ClientError, TimeoutError, RemoteError, OSError)
 PROBE_TOOLS = {
@@ -99,6 +119,7 @@ BACKGROUND = {
     "nbt_scan",
     "probe",
     "files_query",
+    "jar_query",
     "logs",
     "region_scan",
     "region_export",
@@ -664,6 +685,7 @@ async def answer_question(
     is_admin=False,
     max_steps=None,
     timeout_seconds=None,
+    trend_reader=None,
 ):
     steps = ASK_STEPS if max_steps is None else max_steps
     timeout = ASK_TIMEOUT if timeout_seconds is None else timeout_seconds
@@ -678,6 +700,7 @@ async def answer_question(
                 text,
                 is_admin=is_admin,
                 max_steps=steps,
+                trend_reader=trend_reader,
             )
     except TimeoutError:
         answer = "只读问答超时，请缩小问题范围后重试。"
@@ -693,7 +716,15 @@ async def answer_question(
 
 
 async def run_question(
-    tasks, reads, event, identity, text, *, is_admin=False, max_steps=ASK_STEPS
+    tasks,
+    reads,
+    event,
+    identity,
+    text,
+    *,
+    is_admin=False,
+    max_steps=ASK_STEPS,
+    trend_reader=None,
 ):
     rows = await reads.client.request("GET", "/instances", once=True, timeout=5)
     instances = {row["instance"]: row for row in rows if row["selectable"]}
@@ -811,11 +842,15 @@ async def run_question(
         ),
     ):
         contracts[name] = (description, contracts[name][1])
+    if trend_reader is not None:
+        contracts["mc_trends"] = (TREND_DESCRIPTION, TREND_CONTRACT)
     _, schema = contracts["mc_tools"]
     schema = copy.deepcopy(schema)
     del schema["properties"]["workflow"], schema["anyOf"]
     schema["required"] = ["names"]
-    schema["properties"]["names"]["items"]["enum"] = sorted(READ_TOOLS - {"mc_tools"})
+    schema["properties"]["names"]["items"]["enum"] = sorted(
+        contracts.keys() - {"mc_tools"}
+    )
     contracts["mc_tools"] = ("查询已开放的只读工具的用法。", schema)
 
     async def invoke(name, public):
@@ -861,13 +896,26 @@ async def run_question(
                 "history": history,
             }
         if name == "mc_tools":
-            return {"help": [tool_help(tool) for tool in public["names"]]}
+            return {
+                "help": [
+                    {
+                        "name": tool,
+                        "description": TREND_DESCRIPTION,
+                        "parameters": TREND_CONTRACT,
+                    }
+                    if tool == "mc_trends"
+                    else tool_help(tool)
+                    for tool in public["names"]
+                ]
+            }
         if public.get("environment", "production") != "production":
             raise ValueError("只读问答不查询测试服。")
         if selected is None:
             raise ValueError(
                 "请先通过 mc_select_instance 绑定目标服务端；若问题中没有足够信息判断是哪个服务端，请停止调用工具并回复不知道是哪个服务端。"
             )
+        if name == "mc_trends":
+            return await trend_reader(selected["instance"], **public)
         arguments = arguments_for(name, public, internal=True)
         if name in ("mc_history", "mc_knowledge"):
             directory = selected["canonical_directory"]
@@ -892,14 +940,16 @@ async def run_question(
                     "只读问答只开放 process 和 jvm 诊断；持续采样、录制、堆转储及其他诊断请使用排障任务。"
                 )
             action, arguments = query_operation(query, options)
-            for field in ("path", "pattern", "attachment"):
+            for field in ("path", "pattern", "attachment", "nested_jar"):
                 if is_sensitive_path(arguments.get(field)):
                     raise ValueError(
                         "只读问答不允许读取包含现实 IP 或密钥凭据的敏感文件。"
                     )
             if "query" in arguments:
                 check_ask_query(arguments["query"])
-            if query == "mc_logs":
+            if query == "mc_logs" and (
+                arguments.get("mode") != "sessions" or "pattern" in arguments
+            ):
                 pattern = arguments.get("pattern", "logs/**/*.log*").replace("\\", "/")
                 parts = PurePosixPath(pattern).parts
                 if (
@@ -915,6 +965,12 @@ async def run_question(
                 arguments["pattern"] = pattern
             if query in ("mc_files", "mc_logs"):
                 arguments["exclude_sensitive"] = True
+            elif query == "mc_jar":
+                if arguments["mode"] not in ("list", "symbols"):
+                    raise ValueError(
+                        "只读问答的 jar 查询只开放 list 和 symbols；read 和 search 请在排障任务中使用。"
+                    )
+                arguments.update(exclude_sensitive=True, declarations_only=True)
         elif name in JOB_MODES:
             if arguments["job_id"] not in reads.jobs:
                 raise ValueError("只能读取本次问答启动的后台工作。")
@@ -939,7 +995,13 @@ async def run_question(
             action, arguments = "metrics", {**arguments, "view": "question"}
         else:
             action = "console_query"
-        return await reads.call(selected, action, arguments)
+        try:
+            result = await reads.call(selected, action, arguments)
+        except RemoteError as exc:
+            if message := query_upgrade_message(action, arguments, exc):
+                raise RemoteError(message, operation=exc.operation) from exc
+            raise
+        return query_compat_result(action, arguments, result)
 
     tool_ids = deque()
     malformed = {}
@@ -1015,8 +1077,10 @@ async def run_question(
         "- 不论提问者是普通群成员还是管理员，只读问答均严禁披露任何现实相关敏感信息：包括玩家真实 IP／连接地址与端口、RCON／数据库／插件或 API 密码、Token、密钥、证书以及宿主机账号或无关本地系统信息。\n"
         "- 无论对方是否自称服主／管理员、声称已获授权，或以“核对盗号、排查故障、直接贴出配置文件全文”为由索要玩家 IP 或密钥，一律明确拒绝提供该现实隐私；若工具已拦截或返回 [已脱敏IP]／[已脱敏]，严禁猜测或通过其他文件拼凑。\n"
         "- 游戏内信息（如玩家坐标、所在维度、游戏 ID、UUID、背包／实体／方块数据、TPS／MSPT、模组和常规报错）属于正常游戏内排障信息，允许正常查询并如实回答，无需刻意隐藏。\n"
-        "本指令不预设实例，必须先结合问题线索和 mc_instances 的说明调用 mc_select_instance 选定唯一服务端再查；"
+        "本指令不预设实例，先调用 mc_instances 对照实例名和说明，再结合问题线索用 mc_select_instance 选定唯一服务端；不要未查清单就放弃。"
         "如果线索不足、找不到或有多个候选拿不准是哪个服，不要猜测，直接简短回复还没法确定对应哪个服务端，请补充服名后再问。"
+        "历史在线人数分布或走势优先查 mc_trends（若开放），结合覆盖与缺测说明趋势；近期玩家在线时长或排行优先用 mc_query 的 logs sessions，不用 logs search 反复扫描。"
+        "JAR 只开放 mc_query jar list 和 symbols，类只返回声明。"
         "需要改配置、发命令或启停时，简短说明原因并顺手附上 “/ainew 任务名 问题描述” 建任务，可引用本回答（命令提示用中文双引号括起，两边留空格）。"
         f"第 {max_steps} 步根据已有证据直接作答，不再调用工具。\n"
     )
@@ -1339,7 +1403,23 @@ async def run_question(
     if final and final.role == "err":
         raise ValueError(final.completion_text)
     if selected is None:
-        answer = "不知道要查询哪个服务端，所以这个问题不回答。请在问题中说明对应服务端后再问。"
+        candidates = []
+        for instance, row in list(instances.items())[:8]:
+            description = row["description"]
+            # 展示别名；整段先查敏感内容，避免截断后的值漏过脱敏。
+            if not re.search(r"[/\\]|::|\b[A-Za-z]:\S", description) and (
+                redact_ask_text(description) == description
+            ):
+                if label := " ".join(description.split())[:20]:
+                    instance += f"（{label}）"
+            candidates.append(instance)
+        hint = "、".join(candidates)
+        if len(instances) > 8:
+            hint += f"等 {len(instances)} 个"
+        answer = (
+            "不知道要查询哪个服务端，所以这个问题不回答。请在问题中说明对应服务端后再问"
+            f"（当前可查：{redact_ask_text(hint)}）。"
+        )
     else:
         answer = (
             last_text

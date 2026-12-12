@@ -4,6 +4,7 @@ import difflib
 import hashlib
 import json
 import logging
+import re
 import shutil
 import time
 import uuid
@@ -82,9 +83,9 @@ from .evidence import (
     archive_evidence_view,
     evidence_view,
     read_scope,
-    result_at,
     review_evidence,
     tool_evidence,
+    wrapped_result_at,
 )
 from .model_budget import (
     CompactionMessage,
@@ -97,7 +98,15 @@ from .model_budget import (
 from .plans import approval_command, is_test_direct_plan, plan_identity
 from .playbooks import MOD_REPAIR_GUIDE as MOD_REPAIR_GUIDE
 from .playbooks import PLAYBOOKS
-from .query_cli import QueryError, QueryHelp, parse_query, query_argv, query_operation
+from .query_cli import (
+    QueryError,
+    QueryHelp,
+    parse_query,
+    query_argv,
+    query_compat_result,
+    query_operation,
+    query_upgrade_message,
+)
 from .review import (
     REVIEW_VERSION,
     digest,
@@ -109,7 +118,7 @@ from .review import (
 )
 from .tasks import WakeupTimeError, format_local_time
 from .tool_arguments import argument_error, arguments_for, model_continuations
-from .tool_help import resolved_query, tool_catalog, tool_help
+from .tool_help import resolved_query, tool_help
 from .tool_results import (
     JOB_METADATA_NOTE,
     JOB_STATIC_FIELDS,
@@ -117,7 +126,7 @@ from .tool_results import (
     model_result,
     plain_output,
 )
-from .tool_schemas import BASE_TOOLS, QUERY_TOOLS, TOOLS
+from .tool_schemas import QUERY_TOOLS, TOOLS
 from .tracing import traced_provider
 from .workspace_tools import JDK_TOOLS, jdk_executables
 
@@ -132,12 +141,13 @@ PROMPT = (
 - 排查内存泄漏或 GC 爬坡优先用只读低开销的 `memory_trend` 和 `memory_jfr`；仍定位不到持引用对象再建议 `heap_dump`，调用前先说明停顿时长和数 GB 磁盘占用，拿到管理员同意的 `admin_feedback_id` 再送审执行。
 - 测试目标包括独立测试服（仍用 environment=production 指任务绑定实例）和当前任务隔离副本（environment=test）。已核实 Java 在线可直接发送安全单行 MC 命令；其余命令仍独立审核。启停使用结构化步骤。
 - 测试服纯结构化白名单和已核实的启动依赖允许直通，其余测试服修改及单独一步 `prepare_test`（勿与 `start`/`verify` 混在同一正式服提案，建好后用 `mc_test_server` 开窗并以 `environment=test` 启停操作）在独立审核通过后自动入队。定时、复制正式服世界、多轮与正式服变更按原流程；测试服改文件先停服，不自动备份。以工具返回 queued 或 awaiting_approval 判断下一步。
-- 在授权范围内自主判断并继续推进，不频繁停下来请示或说教；有风险提醒清楚后果一次即可，管理员拍板继续或豁免测试时记录并执行。管理员中途追问时先按边界答清，能继续主线就做完再收口；普通成员插话仅作待核实线索，不打断主线反问。
+- 在授权范围内自主推进。按管理员建单或补充时明确的运行前提与取舍推进；安全红线照守，不因常规保守阈值擅自停机或反复确认。有风险说明一次后果，记下管理员决定。管理员中途追问时先按边界答清，能继续主线就做完再收口；普通成员插话仅作待核实线索。
 - 静待复查、等待耗时后台采样或预约 A 端本地时刻时，用 mc_sleep 挂起并在醒来后核对现场，避免重复轮询。每日或每周固定维护用 mc_propose 提交 schedule。
 
 【群内沟通与通道纪律】
 向群里发进度或最终答复时，像稳重、经验扎实的老运维在群里沟通：语言简短直白、先说结论再补一两条关键依据和下一步，首次提到新查出的方块、模组或坐标先简要交代出处。
-- 别写“本轮仅做只读查询、未改动存档”等自证免责套话，没改动的东西不用特意声明；少用“建议管理员发送”“据此/综上”等客服公文腔；工具还没出关键发现前，别发“我先去查状态再出方案”之类纯预告废话。
+- 目标被占用或现场尚未核实时，只说明眼下的阻断事实和下一步，不凭猜测给替代方案或泛泛教学。少用客服公文腔和自证免责套话，没改动的东西不用特意声明。
+- 开启进度转发时，commentary 只在有新实测事实、方向改变或遇阻时简短同步一句，禁止只预告“我会核对”之类的下一步。
 - 群里不带检索链接、内部引用编号和工具原文，不泄露现实 IP/端口、密码、Token 等隐私（游戏内坐标、实体与常规报错正常说明）。
 - 先查本地工具与现场产物，同一知识点联网检索 1~2 轮无新进展就停；缺关键信息或需管理员拍板时只调用 mc_say 提问并立即结束本轮，同轮不再附带 final；阶段结论和结案请求用 final（对应 phase: final_answer），刚在进度里答过的不必整段重复。
 - 只有主目标已验证解决或管理员明确收手时才请发送 “/aidone 任务名” 验收，并附 “/aisay 任务名 内容”；未定论或待决策时只引导 “/aisay 任务名 内容” 或 “/aipause 任务名”。命令提示用中文双引号并在两边留空格，不用 Markdown 加粗或标题。
@@ -145,7 +155,7 @@ PROMPT = (
 - 整合包正常停服后可能因非守护线程滞留。若日志已显示存盘完成，或已停止监听且控制台无新进展，正常 stop 超时或旧 Java 仍在，核对 java_processes 的唯一 PID、created 和窗口 session_id。把 force_stop 和已知的后续文件修改、启动与验证合在同一份 mc_propose 方案中送审待批。除非管理员要求追查根因，无需默认抓 JVM 线程栈或反复 stop。
 
 【工具契约】
-若 runtime_state.instances 列出唯一明确目标，直接用 mc_select_instance 绑定；缺清单时用 mc_instances。绑定返回实时运行态、窗口/Java PID、经验索引，B 可用时附 probe、worlds、recent_incidents；仅需主机 CPU/内存/磁盘或完整进程 RSS 时再用 mc_status。文件、日志、NBT/区域与进程/JVM 诊断统一用 mc_query，低频专项用 mc_tools 加载。ok 只表示受理；遇到 context_capacity 收窄证据或拆步重试；unknown 沿原 operation_id 核实，不换编号重放；参数失败按 error.path 就地修正。"""
+若 runtime_state.instances 列出唯一明确目标，直接用 mc_select_instance 绑定；缺清单时用 mc_instances。绑定返回实时运行态、窗口/Java PID、经验索引，B 可用时附 probe、worlds、recent_incidents；仅需主机 CPU/内存/磁盘或完整进程 RSS 时再用 mc_status。文件、日志、JAR、NBT/区域与进程/JVM 诊断统一用 mc_query，工具帮助与专项指引用 mc_tools。ok 只表示受理；遇到 context_capacity 收窄证据或拆步重试；unknown 沿原 operation_id 核实，不换编号重放；参数失败按 error.path 就地修正。"""
     + "\n"
     + TASK_POLICY
 )
@@ -872,6 +882,8 @@ class AstrBotAgent:
         )
         say_queued = False
         wakeup_scheduled = False
+        fast = job.get("mode") == "fast"
+        fast_action_blocked = False
         claimed = set()
 
         def effective_system_for(rt):
@@ -888,7 +900,7 @@ class AstrBotAgent:
                     else "未启用，不能使用。"
                 )
                 progress_note = (
-                    "\n本轮执行进度汇报转发已开启。commentary 会直接发到群：只在查出关键线索、方向改变或遇阻时简短同步一句，别发‘我先去查状态’之类纯预告，也别输出推理过程、逐条工具日志或用 mc_say 重复。"
+                    "\n本轮执行进度汇报转发已开启。commentary 会直接发到群：只在有新实测事实、方向改变或遇阻时简短同步一句，禁止纯预告；不输出推理过程、逐条工具日志或用 mc_say 重复。"
                     if rt.forward_progress
                     else "\n本轮执行进度汇报转发已关闭，commentary 仅保存本地，不通过 mc_say 绕过开关；必要提问和最终答复照常发送到群。"
                 )
@@ -1062,14 +1074,20 @@ class AstrBotAgent:
             record["instance"] = job["instance"]
             record["directory"] = job.get("directory")
             tasks.store.save("tool_call", record["id"], record)
-            return await tasks.client.call(
-                job["instance"],
-                action,
-                arguments,
-                operation_id=record["operation"],
-                task_id=job["id"],
-                stopped=lambda: job["stop_requested"],
-            )
+            try:
+                result = await tasks.client.call(
+                    job["instance"],
+                    action,
+                    arguments,
+                    operation_id=record["operation"],
+                    task_id=job["id"],
+                    stopped=lambda: job["stop_requested"],
+                )
+            except RemoteError as exc:
+                if message := query_upgrade_message(action, arguments, exc):
+                    raise RemoteError(message, operation=exc.operation) from exc
+                raise
+            return query_compat_result(action, arguments, result)
 
         async def local(record, arguments):
             workspace = record["name"] == "mc_workspace"
@@ -1198,14 +1216,6 @@ class AstrBotAgent:
                     "error_code": "unknown_tool",
                     "execution_state": "not_executed",
                     "reason": f"未知工具：{name}",
-                }
-            elif name not in tools.names():
-                result = {
-                    "not_executed": True,
-                    "error_code": "precondition_failed",
-                    "execution_state": "not_executed",
-                    "reason": f"工具尚未加载：{name}；先用mc_tools加载后再调用。",
-                    "load_tool": name,
                 }
             else:
                 try:
@@ -1374,7 +1384,7 @@ class AstrBotAgent:
             return result
 
         async def invoke(record, arguments):
-            nonlocal say_queued, tool_definitions, wakeup_scheduled
+            nonlocal say_queued, wakeup_scheduled
             name = record["name"]
             if record.get("remote"):
                 return await remote(record, **record["remote"])
@@ -1415,29 +1425,9 @@ class AstrBotAgent:
                 workflow = arguments.get("workflow")
                 if workflow and workflow not in job.get("loaded_workflows", []):
                     job.setdefault("loaded_workflows", []).append(workflow)
-                for requested in names:
-                    if requested in tools.names():
-                        continue
-                    description, schema = next(
-                        (description, schema)
-                        for tool, description, schema in TOOLS
-                        if tool == requested
-                    )
-                    tools.add_tool(
-                        McTool(
-                            name=requested,
-                            description=description,
-                            parameters=schema,
-                            callback=dispatch,
-                        )
-                    )
-                job["loaded_tools"] = [
-                    name for name in tools.names() if name not in BASE_TOOLS
-                ]
-                tasks.save(job)
-                tool_definitions = tools.openai_schema()
+                    tasks.save(job)
                 return {
-                    "loaded_tools": job["loaded_tools"],
+                    "loaded_tools": [],
                     "help": [tool_help(requested) for requested in names],
                     **(
                         {"workflow": workflow, "guide": PLAYBOOKS[workflow]}
@@ -1463,7 +1453,7 @@ class AstrBotAgent:
                     ),
                 }
             if name == "mc_instances":
-                return await tasks.instances()
+                return await tasks.instances(group=job.get("group"))
             if name == "mc_select_instance":
                 return await tasks.select_instance(job, **arguments)
             if name == "mc_history":
@@ -2218,24 +2208,12 @@ class AstrBotAgent:
                     if not rows or rows[0]["seq"] != arguments["entry"]:
                         raise ValueError("历史引用不属于当前任务")
                     body = rows[0]["body"]
-                    path = arguments.get("result_path", [])
-                    try:
-                        value = result_at(body, path)
-                    except ValueError as exc:
-                        result = body.get("result")
-                        if path and path[0] not in body and isinstance(result, dict):
-                            data = result.get("data")
-                            if path[0] in result:
-                                prefix = ["result"]
-                            elif isinstance(data, dict) and path[0] in data:
-                                prefix = ["result", "data"]
-                            else:
-                                raise
-                            suggestion = json.dumps(prefix + path, ensure_ascii=False)
-                            raise ValueError(
-                                f"{exc}；请改用 result_path={suggestion}"
-                            ) from exc
-                        raise
+                    path, value = wrapped_result_at(
+                        body,
+                        arguments.get("result_path", []),
+                        ("result",),
+                        ("result", "data"),
+                    )
                     if (
                         arguments.get(
                             "view", "value" if "offset" in arguments else "summary"
@@ -2265,6 +2243,7 @@ class AstrBotAgent:
                     return {
                         "text": text[offset:end],
                         "next_offset": end if len(text) > end else None,
+                        "result_path": path,
                     }
                 if name == "mc_operation_read":
                     return await remote(
@@ -2480,12 +2459,16 @@ class AstrBotAgent:
                                 previous = tool_evidence(previous)
                                 if read_scope(previous) == read_scope(current_source):
                                     sources.append(previous)
-                    unique = review_evidence([*sources, current_source], 12000)[-1][
-                        "result"
-                    ]
+                    unique = review_evidence(
+                        [*sources, current_source], PAGE_CHAR_LIMIT
+                    )[-1]["result"]
                     if isinstance(unique, dict) and (
                         unique.get("covered_by") or unique.get("same_as")
                     ):
+                        if record["name"] == "mc_context_history" and (
+                            path := record["result"].get("result_path")
+                        ):
+                            unique["result_path"] = path
                         record["model_result"]["data"] = plain_output(unique)
                 original = record["model_result"]
                 data = original["data"]
@@ -2551,10 +2534,22 @@ class AstrBotAgent:
                         **original,
                         "data": {
                             **metadata,
+                            **(
+                                {"details": data["details"]}
+                                if isinstance(data, dict) and "details" in data
+                                else {}
+                            ),
+                            **(
+                                {"background_next_call": continuation}
+                                if (continuation := original.get("next_call"))
+                                and continuation["name"]
+                                in ("mc_job_read", "mc_job_wait", "mc_artifact_read")
+                                else {}
+                            ),
                             "complete": False,
                             "context_entry": entry,
                             "overview": reading_view(data, ("result", "data")),
-                            "message": "原始结果按预算外置，先看overview，按目标读取必要字段；勿全文分页或重跑。",
+                            "message": "原始结果按预算外置；可直接用定位线索续读后台，或按overview读取必要原值。",
                         },
                         "next_call": {
                             "name": "mc_context_history",
@@ -2600,18 +2595,45 @@ class AstrBotAgent:
             return revision, streak
 
         def settle_error_streak(step, records):
+            nonlocal fast_action_blocked
             revision, streak = error_streak()
-            if step.get("admin_revision", revision) != revision:
-                return
             for record in records:
                 if "model_result" not in record:
                     continue
                 result = record["model_result"]
+                code = result.get("error", {}).get("code")
+                name, arguments = resolved_query(record)
+                if (
+                    fast
+                    and job.get("instance") is not None
+                    and (
+                        name
+                        in (
+                            "mc_propose",
+                            "mc_console_send",
+                            "mc_exec",
+                        )
+                        or name == "mc_test_server"
+                        and arguments.get("mode") in ("open", "close")
+                        or name == "mc_workspace"
+                        and arguments.get("mode") == "exec"
+                        or name == "mc_diagnostics"
+                        and arguments.get("mode") == "heap_dump"
+                    )
+                ):
+                    if code in ("review_denied", "precondition_failed"):
+                        fast_action_blocked = True
+                    elif result["ok"] and record["result"].get("status") not in (
+                        "failed",
+                        "cancelled",
+                    ):
+                        fast_action_blocked = False
+                if step.get("admin_revision", revision) != revision:
+                    continue
                 if result["ok"] is True:
                     job.pop("error_streak", None)
                     streak = None
                     continue
-                code = result.get("error", {}).get("code")
                 if record["name"] == "mc_search" or code not in (
                     "review_denied",
                     "invalid_arguments",
@@ -2733,10 +2755,6 @@ class AstrBotAgent:
         ):
             job.setdefault("loaded_workflows", []).append("mod_repair")
 
-        loaded_tools = job.get("loaded_tools", [])
-        if BASE_TOOLS.intersection(loaded_tools):
-            loaded_tools = [name for name in loaded_tools if name not in BASE_TOOLS]
-            job["loaded_tools"] = loaded_tools
         tools = McToolSet(
             [
                 McTool(
@@ -2745,14 +2763,7 @@ class AstrBotAgent:
                     parameters=schema,
                     callback=dispatch,
                 )
-                for name, description, schema in sorted(
-                    TOOLS,
-                    key=lambda item: (
-                        item[0] not in BASE_TOOLS,
-                        loaded_tools.index(item[0]) if item[0] in loaded_tools else 0,
-                    ),
-                )
-                if name in BASE_TOOLS or name in loaded_tools
+                for name, description, schema in TOOLS
             ]
         )
         tool_definitions = tools.openai_schema()
@@ -3043,9 +3054,8 @@ class AstrBotAgent:
         async def inject(
             kwargs, *, force=False, rejected_compaction=False, runtime=None
         ):
-            nonlocal request_snapshot, tool_definitions
+            nonlocal request_snapshot
             rt = runtime or primary_runtime
-            tool_definitions = tools.openai_schema()
             history = clean_history(
                 [item.model_dump(mode="json") for item in wrapper.messages[1:]],
                 copy_messages=False,
@@ -3219,37 +3229,34 @@ class AstrBotAgent:
             + rules
         )
         tool_note = (
-            "\n工具使用：文件、日志、NBT/区域与进程/JVM诊断统一用 mc_query。"
-            "当前已注册的基础工具可直接调用，例如 mc_select_instance、mc_query、mc_say、mc_console_read、mc_propose、mc_verify、mc_plan_finish。"
-            "只有下方“可按需加载的能力”列表中的低频工具才需先用 mc_tools 加载，下一次请求即可调用。"
-            "当前工具定义和帮助是参数格式依据；运行规则中的生产操作约束继续遵守。\n可按需加载的能力：\n"
-            + tool_catalog()
+            "\n工具使用：文件、日志、JAR、NBT/区域与进程/JVM诊断统一用 mc_query。"
+            "所给工具均可直接调用。mc_tools 可查工具用法或专项指引；生产操作仍须遵守运行规则。"
         )
         systems = {}
         cyber_prefix = self.cyber_prompt_prefix(store=tasks.store, task=job["id"])
         # Recovery may materialize a result and consult the current schema budget.
         await recover_step()
         if wakeup_scheduled:
-            return
+            return False
         if say_queued:
             job["messages"].extend(drain_main_input())
             job["state"] = "waiting"
             tasks.save(job)
-            return
+            return False
         if (
             job["state"] == "paused"
             or job["state"] == "applying"
             or job["stop_requested"]
         ):
-            return
+            return False
         if job["plan"]:
             job["messages"].extend(drain_main_input())
             append_runtime_state(job["messages"])
             job["state"] = "waiting"
             tasks.save(job)
-            return
+            return False
         if job["state"] == "waiting":
-            return
+            return False
         wrapper = AgentContextWrapper(
             context=AstrAgentContext(context=self.context, event=event),
             tool_call_timeout=86400,
@@ -3281,7 +3288,7 @@ class AstrBotAgent:
         self.runners[job["id"]] = runner
         self.requests[job["id"]] = provider
         final_text = ""
-        called_tool = False
+        hit_max_steps = False
         try:
             for _ in range(self.max_steps):
                 if (
@@ -3292,9 +3299,8 @@ class AstrBotAgent:
                     or job["stop_requested"]
                 ):
                     break
-                async for event in runner.step():
-                    if event.type == "tool.started" and job.get("open_step"):
-                        called_tool = True
+                async for _ in runner.step():
+                    pass
                 if job["state"] == "paused" or job["stop_requested"]:
                     break
                 response = provider.last_response
@@ -3363,8 +3369,9 @@ class AstrBotAgent:
                 ):
                     await reset_runner()
             else:
+                hit_max_steps = not runner.done()
                 if (
-                    not runner.done()
+                    hit_max_steps
                     and not say_queued
                     and not wakeup_scheduled
                     and not tasks.active_plan(job)
@@ -3390,8 +3397,14 @@ class AstrBotAgent:
                 final_text = plain_group_text(final_text)
                 if job.get("proposal_invalidated") and not job.get("plan"):
                     final_text += "\n【程序状态】原待批准方案已因补充失效，当前没有可批准方案；需要修改时须重新提案。"
-                fast = job.get("mode") == "fast"
-                if tasks.can_auto_close_fast(job, say_queued=say_queued):
+                if (
+                    tasks.can_auto_close_fast(job, say_queued=say_queued)
+                    and not fast_action_blocked
+                    and not re.search(
+                        rf"(?<![\w/])/(?:mc)?aisay\s+{re.escape(job['name'])}(?=\s|[”\"'，。；！？]|$)",
+                        final_text,
+                    )
+                ):
                     job.update(
                         stop_requested=True,
                         cancel_pending=True,
@@ -3420,7 +3433,7 @@ class AstrBotAgent:
                 budget=job.get("context_budget"),
                 messages=len(job["messages"]),
             )
-        return called_tool
+        return hit_max_steps
 
     async def brief(self, tasks, job, *, resolved=None):
         report = job.get("report") or ""
@@ -3826,6 +3839,7 @@ class AstrBotAgent:
             "- 状态：<active 或 superseded，默认 active>\n"
             "- 关键词：<逗号或顿号分隔的3~8个精准检索词，如模组插件名、异常类、配置项、报错特征>\n"
             "- 环境：<MC版本 / 加载器 / Java版本，未知写未知>\n"
+            "- 操作配方：<已实测生效的精确命令语法、关键路径或避坑要点，限一两句，无则写无>\n"
             "- 替代案例：<无，或被本案修正覆盖的旧case_id，逗号分隔>\n"
             "### 结论与适用条件\n首句直接给核心根因或结论与适用前提。\n"
             "### 依据或故障原因\n### 实际操作与验证结果\n### 失败尝试与避坑\n### 备份与恢复线索\n### 来源与边界\n"

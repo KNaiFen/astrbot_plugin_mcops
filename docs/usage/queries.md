@@ -2,7 +2,7 @@
 
 [使用索引](README.md) · [运行维护](operations.md)
 
-AI 通过 `mc_query` 查询当前绑定实例的文件、日志、存档和进程。其他工具按需要加载，群内仍用自然语言提出目标，无须手写这些内部命令。
+AI 通过 `mc_query` 查询当前绑定实例的文件、日志、JAR、存档和进程。群内仍用自然语言提出目标，无须手写这些内部命令。
 
 ## 查看帮助
 
@@ -26,6 +26,7 @@ AI 通过 `mc_query` 查询当前绑定实例的文件、日志、存档和进�
 | 查找文件 | `files find --glob config/**/*.toml` |
 | 检索文本 | `files search --glob config/**/*.toml --query timeout` |
 | 定向查询日志 | `logs search --query Exception --glob logs/**/*.log*` |
+| 近期玩家在线时长与排行 | `logs sessions --hours 72 --top 20` |
 | 查看独立 NBT 结构 | `nbt read --path level.dat --nbt-path '["Data"]' --view children` |
 | 跨玩家／独立 NBT 检索 | `nbt scan --scope playerdata`、`nbt scan --scope saved_data --query village` |
 | 区域存档／方块查询 | `region-nbt`、`region-blocks` |
@@ -68,9 +69,38 @@ NBT 节点太大时，查询返回截断预览、字节数或其下界，以及�
 
 `logs search` 优先查 `latest.log`，再按修改时间从新到旧扫描。普通日志超过剩余额度时，优先查文件尾部，摘要标记 `truncated_reason: tail_window`，行号从该窗口起算。`files tail` 对超过 64 MiB 的文本也只查尾部，结果标记 `tail_window: true`，原始行号为 `null`；`files read` 仍要求文件不超过 64 MiB。
 
+`logs sessions` 默认统计过去 72 小时的完整会话，`--hours` 可设 1–720，`--start-time` 优先于它，`--end-time` 默认当前时间。时间用 B 本地 ISO 格式，最长 30 天。`--player` 按精确游戏 ID 返回会话明细；`--top` 允许 1–100，默认 20。默认只读 `latest.log` 和按日期归档的普通或 gzip 日志，`--glob` 可收窄到 `logs/` 内，`--encoding` 默认 UTF-8。
+
+```json
+{"argv":["logs","sessions","--hours","168","--top","10"]}
+{"argv":["logs","sessions","--start-time","2026-11-20T18:00:00","--end-time","2026-11-21T02:00:00","--player","Steve"]}
+```
+
+统计以服务端上下线记录为准，含挂机；停服会结算当时已记录的在线会话。未配对或截断的会话不补算时长，`partial` 和 `truncated_reason` 表示扫描触及上限。日志缺失会缩小可核实的范围。询问历史在线**人数**分布时，`/aiask` 会优先使用本群或显式共享的监控趋势；缺测时间不计为零。`logs sessions` 提示 B 版本不支持时，请配套更新 B 主机程序。
+
 `files tail` 可在一页容纳时仍按原顺序输出；需要多页时，首页直接包含文件最末尾，继续翻页查看更早的尾行（`tail_order: eof_first`）。每页内仍按原文件顺序阅读。
 
 `files find` 最多返回 10,000 个匹配文件；发现更多时返回 `partial: true` 和 `truncated_reason: find_limit`，可用更具体的 `--glob` 缩小范围。世界自动发现和数据包清单会忽略大小写跳过插件、网页地图、备份、日志和缓存等目录；数据包清单也跳过区块、实体、兴趣点和玩家数据目录。文本补丁的预览和应用都只接受不超过 16 MiB 的目标文件。
+
+## JAR 与 ZIP 检视
+
+`jar` 只读当前实例目录内的 `.jar` 或 `.zip`。用 `--nested-jar` 指定归档中的嵌套 JAR 条目。普通群成员用 `/aiask` 时仅可列条目或看类声明，敏感路径与条目会被过滤，常量池字面值不会返回。
+
+| 子命令 | 用法 |
+|---|---|
+| `list` | 列出名称、大小，`--glob` 匹配条目，`--offset` 从 0 开始，`--limit` 默认 100。按 `next_offset` 续读。 |
+| `read` | 用 `--entry` 读取 UTF-8 文本资源，`--start-line` 从 1 开始，`--line-count` 默认 200。按 `next_start_line` 续读。 |
+| `symbols` | 用 `--class-names` 传 1–10 个 Java 类名，返回类、父类、接口、字段、方法声明及有界常量池摘要。签名使用 JVM 描述符；需要完整反编译或补丁时用 A 的工作区。 |
+| `search` | 用 `--query` 搜类符号或文本，`--scope` 可选 `all`、`classes`、`resources`，默认 `all`；支持 `--regex`、`--case-sensitive`、`--glob` 和 `--include-nested`，`--limit` 默认 50。 |
+
+```json
+{"argv":["jar","list","--path","mods/example.jar","--glob","META-INF/*"]}
+{"argv":["jar","read","--path","mods/example.jar","--entry","META-INF/mods.toml"]}
+{"argv":["jar","symbols","--path","mods/example.jar","--class-names","[\"com.example.Mod\"]"]}
+{"argv":["jar","search","--path","mods/example.jar","--query","example","--include-nested"]}
+```
+
+查询由 B 在后台执行，大结果有界返回，未完成时沿原后台编号等待或取消。若提示 B 不支持 JAR 查询，请配套更新 B 主机程序。
 
 ## 维度与坐标自动定位
 
@@ -135,7 +165,7 @@ NBT 节点太大时，查询返回截断预览、字节数或其下界，以及�
 
 返回沿用 `ok/data`、证据引用及 `next_call`。后台状态由 `data.status` 表示，`complete` 说明读取范围；发起查询后沿原 `job_id` 等待和续读，`mc_job_wait` 在有新增输出事件或任务结束时立即返回。长字段先看概览，用路径或文本定位取回必要部分。未知执行状态沿原 `operation_id` 查询，不换编号重跑。
 
-控制台常用操作、Probe 常用诊断、提案、独立验证和多轮收尾可直接调用。网页、下载等专项工具通过 `mc_tools` 按名称加载，详细说明与示例同时返回；暂停和重启保留当前任务已加载集合。`mc_tools` 也可以查询默认工具的帮助。安装更新保留用户编辑的运行时规则文件。
+全部任务工具（含控制台、Probe 诊断、查询、提案、网页、下载、工作区、试服与 MOD 搜索）均固定常驻在任务工具列表中，可直接调用；详细参数说明、示例与专项操作指引通过 `mc_tools` 按需查阅。安装更新保留用户编辑的运行时规则文件。
 
 ## 在 B 的虚拟环境中运行
 

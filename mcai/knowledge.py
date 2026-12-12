@@ -19,7 +19,8 @@ CASE_MARKER = re.compile(r"^<!-- mcai-case (\S+) -->[ \t]*\r?$", re.M)
 INDEX_NOTE = "以上仅列出相关历史经验索引；需要完整排查步骤或原参数时，请按经验编号调用 mc_knowledge 读取详情。"
 SOURCE_NOTE = "历史经验，请核实当前版本与现场，不构成修复授权"
 META_LINE = re.compile(
-    r"^\s*- (标题|类型|状态|关键词|环境|替代案例)[：:]\s*(.*?)\s*$", re.M
+    r"^\s*- (标题|类型|状态|关键词|环境|操作配方|替代案例)[：:][^\S\r\n]*(.*?)\s*$",
+    re.M,
 )
 # 中文按二元片段检索，排除运维叙述中的通用词，避免长日志凭泛词数量占据前列。
 STOP_WORDS = frozenset(
@@ -77,6 +78,7 @@ def parse_cases(text):
             title, date = match.groups()
         body = ((lines[1] if len(lines) > 1 else "") if heading else section).strip()
         meta = metadata(body)
+        recipe = meta.get("操作配方", "").strip()
         conclusion = re.search(
             r"^### (?:结论与适用条件|结论)\s*\n(.*?)(?=^#{1,6} |\Z)", body, re.M | re.S
         )
@@ -118,6 +120,7 @@ def parse_cases(text):
             "category": meta.get("类型", ""),
             "keywords": split_values(meta.get("关键词", "")),
             "environment": meta.get("环境", ""),
+            "recipe": "" if recipe == "无" else recipe,
             "declared_status": "superseded"
             if meta.get("状态") == "superseded"
             else "active",
@@ -147,7 +150,12 @@ def parse_cases(text):
             }
         )
         vector.update(
-            {key: count * 2 for key, count in Counter(terms(row["summary"])).items()}
+            {
+                key: count * 2
+                for key, count in Counter(
+                    terms(row["summary"] + " " + row["recipe"])
+                ).items()
+            }
         )
         row["_terms"], row["_length"] = vector, sum(vector.values())
     return result
@@ -759,6 +767,12 @@ class Knowledge:
             result["message"] = "该目录尚无已验收案例"
         while result[field] and len(json.dumps(result, ensure_ascii=False)) > 1600:
             result[field].pop()
+        # 先保留原来的命中条目，配方只占剩余预算。
+        for item, (_, _, row, _) in zip(result["cases"], ranked, strict=False):
+            if recipe := row["recipe"]:
+                item["recipe"] = recipe[:160]
+                if len(json.dumps(result, ensure_ascii=False)) > 1600:
+                    del item["recipe"]
         return result
 
     async def append(self, job, text):

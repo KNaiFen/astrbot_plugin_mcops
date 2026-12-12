@@ -12,6 +12,7 @@ from .tool_schemas import QUERY_TOOLS
 QUERY_COMMANDS = {
     "files": "mc_files",
     "logs": "mc_logs",
+    "jar": "mc_jar",
     "nbt": "mc_nbt",
     "region-nbt": "mc_region_nbt",
     "region-blocks": "mc_region_blocks",
@@ -22,6 +23,27 @@ QUERY_COMMANDS = {
     "incidents": "mc_incidents",
 }
 EXAMPLES = {
+    "jar": [
+        ["jar", "list", "--path", "mods/example.jar", "--glob", "META-INF/*"],
+        ["jar", "read", "--path", "mods/example.jar", "--entry", "META-INF/mods.toml"],
+        [
+            "jar",
+            "symbols",
+            "--path",
+            "mods/example.jar",
+            "--class-names",
+            '["com.example.Mod"]',
+        ],
+        [
+            "jar",
+            "search",
+            "--path",
+            "mods/example.jar",
+            "--query",
+            "example",
+            "--include-nested",
+        ],
+    ],
     "incidents": [
         ["incidents", "list"],
         ["incidents", "console", "--id", "实际故障编号", "--query", "Exception"],
@@ -39,7 +61,10 @@ EXAMPLES = {
         ["files", "read", "--path", "server.properties", "--line-count", "30"],
         ["files", "search", "--glob", "config/**/*.toml", "--query", "timeout"],
     ],
-    "logs": [["logs", "search", "--query", "Exception", "--glob", "logs/**/*.log*"]],
+    "logs": [
+        ["logs", "search", "--query", "Exception", "--glob", "logs/**/*.log*"],
+        ["logs", "sessions", "--hours", "72", "--player", "Steve"],
+    ],
     "nbt": [
         [
             "nbt",
@@ -186,7 +211,7 @@ GUIDANCE = {
     "region-blocks": "read的block-x/y/z是全局方块坐标；search的x/z是全局区块坐标；preview-batch预览批量方块修改。可按dimension与world-path自动定位。磁盘数据不代表未保存的服内现场。",
     "region-check": "省略x/z检查整份文件（0字节空区域返回valid=true,empty=true；非空缺头返回unverifiable）；提供x/z点检查并返回fingerprint。",
     "region-scan": "bounds为全局方块[minX,minY,minZ,maxX,maxY,maxZ]；先限定必要范围。capture-targets冻结修改目标，target_fingerprint作为后续manifest_sha256。计数不代表实测耗时。",
-    "logs": "默认view=events返回完整多行异常归组、次数、代表栈及罕见组。先据此选择，再用view=value读必要原文；时间按实例本地ISO格式。",
+    "logs": "search 默认按完整多行异常归组，用 view=value 读原文。sessions 聚合已闭合会话；start-time 优先于 hours，默认读最新日志和日期归档。时间按实例本地 ISO 格式。",
     "diagnostics": "process采集CPU/I/O增量、内存和线程；jvm还采集实际JDK的参数、堆概要和线程快照。"
     "chunk-jfr默认静默录制60秒区块生成与区域读写JFR（需复现时传--notify-user）；"
     "memory-jfr默认25秒（10至60）；memory-trend默认300秒，每60秒采样，末尾可附JFR。"
@@ -294,8 +319,6 @@ def parser():
         )
         group.set_defaults(_tool=name)
         modes = schema.get("properties", {}).get("mode", {}).get("enum", [])
-        if name == "mc_logs":
-            modes = ["search"]
         branches = group.add_subparsers(dest="_mode", required=True) if modes else None
         for mode in modes or [None]:
             target = (
@@ -422,9 +445,11 @@ def parse_query(argv):
     name = arguments.pop("_tool")
     arguments.pop("_command")
     mode = arguments.pop("_mode", None)
-    if mode is not None and name != "mc_logs":
+    if mode is not None:
         arguments["mode"] = mode.replace("-", "_")
     validate(arguments, QUERY_TOOLS[name][1])
+    if name == "mc_logs" and mode == "search":
+        del arguments["mode"]
     return name, arguments
 
 
@@ -461,13 +486,14 @@ def query_operation(name, arguments):
     action = {
         "mc_files": "files_query",
         "mc_logs": "logs",
+        "mc_jar": "jar_query",
         "mc_nbt": "nbt_query",
         "mc_diagnostics": "diagnostics",
         "mc_incidents": "incidents",
         "mc_region_scan": "region_scan",
         "mc_region_export": "region_export",
     }.get(name, "region_query")
-    if name == "mc_logs":
+    if name == "mc_logs" and arguments.get("mode") != "sessions":
         arguments.setdefault("view", "events")
     if action == "region_query":
         mode = arguments.pop("mode", name.removeprefix("mc_region_"))
@@ -481,3 +507,44 @@ def query_operation(name, arguments):
     if name == "mc_nbt" and arguments.get("mode") == "scan":
         action = "nbt_scan"
     return action, arguments
+
+
+LOG_SESSIONS_UPGRADE = (
+    "B 端版本暂不支持 logs sessions 会话聚合，请先配套更新 B 主机程序。"
+)
+JAR_UPGRADE = "B 端版本暂不支持 jar 检视查询，请先配套更新 B 主机程序。"
+
+
+def log_sessions_unsupported(action, arguments, error):
+    return (
+        action == "logs"
+        and arguments.get("mode") == "sessions"
+        and re.search(
+            r"['\"]query['\"]|(?:缺少|缺失|missing|不支持|unsupported|unexpected).*(?:query|参数|parameter|sessions)|(?:参数|sessions).*不支持",
+            str(error),
+            re.I,
+        )
+        is not None
+    )
+
+
+def query_upgrade_message(action, arguments, error):
+    if action == "jar_query" and re.fullmatch(
+        r"(?:ValueError: )?未知操作[：:]\s*jar_query", str(error).strip()
+    ):
+        return JAR_UPGRADE
+    if log_sessions_unsupported(action, arguments, error):
+        return LOG_SESSIONS_UPGRADE
+
+
+def query_compat_result(action, arguments, result):
+    if result.get("status") == "failed" and (
+        message := query_upgrade_message(action, arguments, result.get("error"))
+    ):
+        return {
+            "error_code": "unsupported",
+            "execution_state": "not_executed",
+            "not_executed": True,
+            "error": message,
+        }
+    return result

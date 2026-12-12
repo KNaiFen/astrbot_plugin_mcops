@@ -464,6 +464,16 @@ class TrendDatabase:
             row = await cursor.fetchone()
         return _server_to_dict(row) if row is not None else None
 
+    async def get_managed_server(self, scope_id: str, instance_name: str):
+        async with self._db_lock:
+            cursor = await self.connection.execute(
+                """SELECT * FROM servers
+                   WHERE scope_id = ? AND managed_instance = ? AND deleted_time IS NULL""",
+                (scope_id, instance_name),
+            )
+            row = await cursor.fetchone()
+        return _server_to_dict(row) if row is not None else None
+
     @staticmethod
     async def _check_target_names(connection, scope_id, server_id, name, instance_id):
         cursor = await connection.execute(
