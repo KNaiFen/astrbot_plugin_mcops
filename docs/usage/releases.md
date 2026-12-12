@@ -1,4 +1,11 @@
-# 0.25.4 发布说明
+# 0.25.5 发布说明
+
+0.25.5 继续使用 `mcai-9`，最低要求 AstrBot **v4.30.0**。请按[升级步骤](operations.md#升级步骤)配套更新 A（AstrBot 插件）与 B（Windows 主机）。Probe 仍为 `0.9.1`，已安装同版 Probe 的服无需替换 JAR。
+
+- [托管服 CPU](operations.md#状态查询与只读问答)：`/mcinfo` 可显示近 10 秒和近 60 秒的服务端及宿主机 CPU；由 B 在后台读取系统计数器，无需 Probe，停服仍可查看宿主机 CPU。
+- [趋势库 Schema 10](operations.md#mc-服务器监控与趋势)：CPU 历史随有效 Probe 性能数据每分钟入库，沿用 7 天后 5 分钟、30 天后 30 分钟的聚合规则。Schema 8、9 原地升级；旧版 A 无法直接读取 Schema 10，回退前需准备升级前的备份。`/mcdata` 仍绘制在线人数。
+
+## 0.25.4 发布说明
 
 0.25.4 继续使用 `mcai-9`，最低要求 AstrBot **v4.30.0**。本次改动同时涉及 **A 端（AstrBot 插件）** 与 **B 端（Windows 主机）**，请按[升级步骤](operations.md#升级步骤)配套更新 A 与 B（仅升级 A 时仍兼容旧版 B，但 `logs sessions` 与 `jar` 查询会提示升级 B）；已有托管窗口 `mcai tm` 若已在 `0.25.x` 无需重启，随 B 包提供的 Probe `0.9.1` 构建与 `0.25.2` 相同，已安装 `0.9.1` 的服无需替换 JAR。升级不会覆盖已有运行时规则；本版同步更新了 `AGENTS.md`、`REVIEW_AGENTS.md` 与 `SUMMARY_AGENTS.md` 模板，建议升级后在设置页「[运行时规则](configuration.md#运行时规则)」对比并按需合并。
 

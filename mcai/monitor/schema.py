@@ -1,6 +1,6 @@
 """Trend database schema definitions."""
 
-SCHEMA_VERSION = 9
+SCHEMA_VERSION = 10
 
 SERVERS_SCHEMA = """
     CREATE TABLE IF NOT EXISTS servers (
@@ -46,7 +46,19 @@ SERVER_INDEX_STATEMENTS = (
     """,
 )
 
-PERF_POINTS_SCHEMA = """
+CPU_KINDS = ("process", "system")
+PERF_CPU_DEFINITIONS = tuple(
+    definition
+    for kind in CPU_KINDS
+    for definition in (
+        f"sum_{kind}_cpu REAL CHECK (sum_{kind}_cpu IS NULL OR sum_{kind}_cpu >= 0)",
+        f"max_{kind}_cpu REAL CHECK (max_{kind}_cpu IS NULL OR max_{kind}_cpu >= 0)",
+        f"{kind}_cpu_weight_minutes INTEGER NOT NULL DEFAULT 0 CHECK ({kind}_cpu_weight_minutes >= 0)",
+        f"{kind}_cpu_sample_count INTEGER NOT NULL DEFAULT 0 CHECK ({kind}_cpu_sample_count >= 0)",
+    )
+)
+
+PERF_POINTS_SCHEMA = f"""
     CREATE TABLE IF NOT EXISTS perf_points (
         scope_id TEXT NOT NULL,
         server_id INTEGER NOT NULL,
@@ -66,6 +78,7 @@ PERF_POINTS_SCHEMA = """
         heap_max_bytes INTEGER CHECK (heap_max_bytes IS NULL OR heap_max_bytes >= 0),
         weight_minutes INTEGER NOT NULL DEFAULT 1 CHECK (weight_minutes > 0),
         sample_count INTEGER NOT NULL DEFAULT 1 CHECK (sample_count > 0),
+        {", ".join(PERF_CPU_DEFINITIONS)},
         PRIMARY KEY (scope_id, server_id, bucket_start, bucket_minutes),
         FOREIGN KEY (scope_id, server_id)
             REFERENCES servers(scope_id, server_id) ON DELETE CASCADE

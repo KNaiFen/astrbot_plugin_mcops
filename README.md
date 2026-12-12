@@ -28,7 +28,7 @@ MCOps 由三部分组成，可以装在同一台 Windows 电脑上，也可以�
 
 ## 下载与环境要求
 
-当前版本为 **0.25.4**，A、B 和托管窗口请保持同一版本（协议 `mcai-9`）。见 [0.25.4 下载与校验和](https://github.com/KNaiFen/astrbot_plugin_mcops/releases/tag/v0.25.4)及[更新日志](docs/usage/releases.md)。
+当前版本为 **0.25.5**，A、B 和托管窗口请保持同一版本（协议 `mcai-9`）。见 [0.25.5 下载与校验和](https://github.com/KNaiFen/astrbot_plugin_mcops/releases/tag/v0.25.5)及[更新日志](docs/usage/releases.md)。
 
 - **A 插件包**：`astrbot_plugin_mcops.zip`（也可以直接在 AstrBot 插件页填仓库地址安装）
 - **B 主机包**：`mcai_windows_host-<版本>.zip`（里面自带可选的服内诊断探针 Probe 0.9.1；B 端 CLI 与包名保持 `mcai` 兼容）
@@ -120,7 +120,7 @@ Copy-Item -LiteralPath '.\instances.example.json' -Destination '.\instances.json
 | 指令 | 谁能用 | 做什么 |
 |---|---|---|
 | `/mc [目标]` / `/mclist` | 群成员 | 查本群服务器人数，或查单服状态和在线玩家；`/mclist` 仅列出在用服务器 |
-| `/mcinfo 目标` | 群成员 | 查单服详细运行状态；托管服有 Probe 时显示 TPS、MSPT、区块与 JVM 堆内存 |
+| `/mcinfo 目标` | 群成员 | 查单服详细运行状态；托管服可显示服务端和宿主机 CPU，有 Probe 时还显示 TPS、MSPT、区块与 JVM 堆内存 |
 | `/mcdata [目标] [时间]` / `/mcget 目标` / `/mcids` | 群成员 | 看历史人数趋势（纯图）、查公开地址、列出在用和归档编号 |
 | `/mcadd` / `/mcbind` / `/mcunbind` | 管理员 | 添加外置服、绑定托管服或切换采样来源 |
 | `/mcupdate` / `/mcdel` / `/mcpurge` / `/mccleanup` | 管理员 | 修改、归档、彻底删除服务器，或清理陈旧外置服 |

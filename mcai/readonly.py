@@ -4,6 +4,7 @@ import asyncio
 import copy
 import ipaddress
 import json
+import math
 import re
 import time
 import uuid
@@ -662,6 +663,27 @@ async def server_status(
                     )
         finally:
             await reads.stop()
+    cpu = metrics.get("cpu") if detailed else None
+    windows = cpu.get("windows") if isinstance(cpu, dict) else None
+    if isinstance(windows, dict):
+        for seconds in ("10", "60"):
+            sample = windows.get(seconds)
+            if not isinstance(sample, dict):
+                continue
+            parts = []
+            for key, title in (
+                ("process_percent", "服务端"),
+                ("system_percent", "宿主机"),
+            ):
+                value = sample.get(key)
+                if (
+                    type(value) in (int, float)
+                    and 0 <= value <= 100
+                    and math.isfinite(value)
+                ):
+                    parts.append(f"{title} {value:.1f}%")
+            if parts:
+                memory.append(f"CPU（近 {seconds} 秒）：" + " · ".join(parts))
     if detailed and row.get("maintenance_active"):
         hints.append("维护任务进行中")
     if reads.cleanup_failed:

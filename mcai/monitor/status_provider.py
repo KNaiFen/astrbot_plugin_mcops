@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import math
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -8,11 +9,15 @@ from typing import Protocol
 from aiohttp import ClientError
 
 from ..client import RemoteError
+from .schema import CPU_KINDS
 from .server_address import ServerAddressError, parse_server_address
 from .server_target import ServerTarget
 
 LOG = logging.getLogger(__name__)
 MANAGED_BATCH_LIMIT = 64
+CPU_FIELDS = tuple(
+    f"{kind}_cpu_{stat}" for kind in CPU_KINDS for stat in ("mean", "max_10s")
+)
 
 
 @dataclass(frozen=True)
@@ -29,6 +34,10 @@ class ServerPerfSample:
     heap_used_bytes_mean: float
     heap_used_bytes_max: int
     heap_max_bytes: int | None
+    process_cpu_mean: float | None = None
+    process_cpu_max_10s: float | None = None
+    system_cpu_mean: float | None = None
+    system_cpu_max_10s: float | None = None
 
 
 def parse_perf_sample(raw: object) -> ServerPerfSample | None:
@@ -45,6 +54,8 @@ def parse_perf_sample(raw: object) -> ServerPerfSample | None:
         values = {}
         for field in ServerPerfSample.__dataclass_fields__.values():
             name = field.name
+            if name in CPU_FIELDS:
+                continue
             value = raw[name]
             if name == "heap_max_bytes" and value is None:
                 values[name] = None
@@ -58,10 +69,18 @@ def parse_perf_sample(raw: object) -> ServerPerfSample | None:
             if not valid:
                 raise ValueError(f"{name} 不是有效的非负数")
             values[name] = float(value) if field.type is float else value
-        return ServerPerfSample(**values)
     except (KeyError, ValueError) as exc:
         LOG.warning("忽略无效的 Probe 分钟性能样本：%s", exc)
         return None
+    for name in CPU_FIELDS:
+        value = raw.get(name)
+        if value is None:
+            continue
+        if type(value) in (int, float) and 0 <= value <= 100 and math.isfinite(value):
+            values[name] = float(value)
+        else:
+            LOG.warning("忽略无效的 CPU 分钟性能字段：%s", name)
+    return ServerPerfSample(**values)
 
 
 @dataclass(frozen=True)

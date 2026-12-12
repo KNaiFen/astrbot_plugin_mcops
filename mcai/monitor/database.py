@@ -13,6 +13,8 @@ import aiosqlite
 
 from .formatters import normalize_server_name
 from .schema import (
+    CPU_KINDS,
+    PERF_CPU_DEFINITIONS,
     PERF_INDEX_STATEMENTS,
     PERF_POINTS_SCHEMA,
     SCHEMA_VERSION,
@@ -122,20 +124,45 @@ _PERF_EXTREMES = {
     "max_forced_chunks": ("MAX", "forced_chunks_max"),
     "max_heap_used_bytes": ("MAX", "heap_used_bytes_max"),
 }
-_PERF_COLUMNS = ", ".join((*_PERF_AVERAGES, *_PERF_EXTREMES, "heap_max_bytes"))
-_PERF_MERGE_EXTREMES = (
-    ", ".join(
+_PERF_CPU = {
+    kind: (
+        f"sum_{kind}_cpu",
+        f"max_{kind}_cpu",
+        f"{kind}_cpu_weight_minutes",
+        f"{kind}_cpu_sample_count",
+    )
+    for kind in CPU_KINDS
+}
+_PERF_COLUMNS = (
+    *_PERF_AVERAGES,
+    *_PERF_EXTREMES,
+    "heap_max_bytes",
+    *(col for columns in _PERF_CPU.values() for col in columns),
+)
+_PERF_MERGE_EXTREMES = ", ".join(
+    [
         f"{col} = {operation}(perf_points.{col}, excluded.{col})"
         for col, (operation, _) in _PERF_EXTREMES.items()
-    )
-    + """,
-    heap_max_bytes = CASE
-        WHEN perf_points.heap_max_bytes IS NULL THEN excluded.heap_max_bytes
-        WHEN excluded.heap_max_bytes IS NULL THEN perf_points.heap_max_bytes
-        ELSE MAX(perf_points.heap_max_bytes, excluded.heap_max_bytes)
+    ]
+    + [
+        f"""{col} = CASE
+            WHEN perf_points.{col} IS NULL THEN excluded.{col}
+            WHEN excluded.{col} IS NULL THEN perf_points.{col}
+            ELSE MAX(perf_points.{col}, excluded.{col})
+        END"""
+        for col in ("heap_max_bytes", *(peak for _, peak, _, _ in _PERF_CPU.values()))
+    ]
+    + ["sample_count = perf_points.sample_count + excluded.sample_count"]
+)
+_PERF_CPU_MERGE_MINUTE = ", ".join(
+    f"""{total} = CASE
+        WHEN excluded.{count} = 0 THEN perf_points.{total}
+        WHEN perf_points.{count} = 0 THEN excluded.{total}
+        ELSE perf_points.{total} + (excluded.{total} - perf_points.{total}) / (perf_points.{count} + 1)
     END,
-    sample_count = perf_points.sample_count + excluded.sample_count
-"""
+    {weight} = MAX(perf_points.{weight}, excluded.{weight}),
+    {count} = perf_points.{count} + excluded.{count}"""
+    for total, _, weight, count in _PERF_CPU.values()
 )
 
 
@@ -185,6 +212,10 @@ class PerfPoint:
     heap_used_bytes_mean: float
     heap_used_bytes_max: int
     heap_max_bytes: int | None
+    process_cpu_mean: float | None = None
+    process_cpu_max_10s: float | None = None
+    system_cpu_mean: float | None = None
+    system_cpu_max_10s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -279,8 +310,16 @@ class TrendDatabase:
                 row = await cursor.fetchone()
                 if row is not None:
                     version = int(row[0])
-            if user_version == version == 8:
-                for statement in (PERF_POINTS_SCHEMA, *PERF_INDEX_STATEMENTS):
+            if user_version == version and version in (8, 9):
+                statements = (
+                    (PERF_POINTS_SCHEMA, *PERF_INDEX_STATEMENTS)
+                    if version == 8
+                    else (
+                        f"ALTER TABLE perf_points ADD COLUMN {col}"
+                        for col in PERF_CPU_DEFINITIONS
+                    )
+                )
+                for statement in statements:
                     await connection.execute(statement)
                 await connection.execute(
                     "UPDATE meta SET value = ? WHERE key = 'schema_version'",
@@ -1088,13 +1127,26 @@ class TrendDatabase:
                         " / (perf_points.sample_count + 1)"
                         for col in _PERF_AVERAGES
                     )
+                    cpu = []
+                    for kind in _PERF_CPU:
+                        mean = getattr(perf, f"{kind}_cpu_mean")
+                        present = int(mean is not None)
+                        cpu.extend(
+                            (
+                                mean,
+                                getattr(perf, f"{kind}_cpu_max_10s"),
+                                present,
+                                present,
+                            )
+                        )
                     await connection.execute(
                         f"""
                         INSERT INTO perf_points(
-                            scope_id, server_id, bucket_start, bucket_minutes, {_PERF_COLUMNS}
-                        ) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            scope_id, server_id, bucket_start, bucket_minutes, {", ".join(_PERF_COLUMNS)}
+                        ) VALUES (?, ?, ?, 1, {", ".join("?" for _ in _PERF_COLUMNS)})
                         ON CONFLICT(scope_id, server_id, bucket_start, bucket_minutes)
-                        DO UPDATE SET {averages}, weight_minutes = 1, {_PERF_MERGE_EXTREMES}
+                        DO UPDATE SET {averages}, weight_minutes = 1, {_PERF_MERGE_EXTREMES},
+                            {_PERF_CPU_MERGE_MINUTE}
                         """,
                         (
                             scope_id,
@@ -1109,6 +1161,7 @@ class TrendDatabase:
                                 for _, field in _PERF_EXTREMES.values()
                             ),
                             perf.heap_max_bytes,
+                            *cpu,
                         ),
                     )
             return SampleWrite(True)
@@ -1251,19 +1304,42 @@ class TrendDatabase:
             " * 1.0 / (perf_points.weight_minutes + excluded.weight_minutes))"
             for col in _PERF_AVERAGES
         )
+        cpu_totals = ", ".join(
+            f"SUM(COALESCE({total}, 0)) AS {total}, MAX({peak}) AS {peak}, "
+            f"SUM({weight}) AS {weight}, SUM({count}) AS {count}"
+            for total, peak, weight, count in _PERF_CPU.values()
+        )
+        cpu_scaled = ", ".join(
+            f"CASE WHEN {weight} > 0 THEN {total} * (MIN(target_minutes, {weight}) * 1.0 / {weight}) END, "
+            f"{peak}, MIN(target_minutes, {weight}), {count}"
+            for total, peak, weight, count in _PERF_CPU.values()
+        )
+        cpu_merged = []
+        for total, _, weight, count in _PERF_CPU.values():
+            total_weight = f"(perf_points.{weight} + excluded.{weight})"
+            capped_weight = f"MIN(perf_points.bucket_minutes, {total_weight})"
+            cpu_merged.append(
+                f"""{total} = CASE
+                    WHEN {total_weight} > 0
+                    THEN (COALESCE(perf_points.{total}, 0) + COALESCE(excluded.{total}, 0))
+                        * ({capped_weight} * 1.0 / {total_weight})
+                END,
+                {weight} = {capped_weight},
+                {count} = perf_points.{count} + excluded.{count}"""
+            )
         await connection.execute(
             f"""
             INSERT INTO perf_points(
                 scope_id, server_id, bucket_start, bucket_minutes,
-                {_PERF_COLUMNS}, weight_minutes, sample_count
+                {", ".join(_PERF_COLUMNS)}, weight_minutes, sample_count
             )
             SELECT scope_id, server_id, target_start, target_minutes,
-                {scaled}, {", ".join(_PERF_EXTREMES)}, heap_max_bytes,
+                {scaled}, {", ".join(_PERF_EXTREMES)}, heap_max_bytes, {cpu_scaled},
                 MIN(target_minutes, weight_minutes), sample_count
             FROM (
                 SELECT scope_id, server_id,
                     bucket_start - ((bucket_start % ? + ?) % ?) AS target_start,
-                    ? AS target_minutes, {sums}, {extremes},
+                    ? AS target_minutes, {sums}, {extremes}, {cpu_totals},
                     MAX(heap_max_bytes) AS heap_max_bytes,
                     SUM(weight_minutes) AS weight_minutes, SUM(sample_count) AS sample_count
                 FROM perf_points
@@ -1272,7 +1348,7 @@ class TrendDatabase:
             )
             WHERE true
             ON CONFLICT(scope_id, server_id, bucket_start, bucket_minutes)
-            DO UPDATE SET {merged}, {_PERF_MERGE_EXTREMES},
+            DO UPDATE SET {merged}, {_PERF_MERGE_EXTREMES}, {", ".join(cpu_merged)},
                 weight_minutes = MIN(
                     perf_points.bucket_minutes, perf_points.weight_minutes + excluded.weight_minutes
                 )
@@ -1341,12 +1417,17 @@ class TrendDatabase:
         extremes = ", ".join(
             f"{col} AS {field}" for col, (_, field) in _PERF_EXTREMES.items()
         )
+        cpu = ", ".join(
+            f"CASE WHEN {weight} > 0 THEN {total} / {weight} END AS {kind}_cpu_mean, "
+            f"{peak} AS {kind}_cpu_max_10s"
+            for kind, (total, peak, weight, _) in _PERF_CPU.items()
+        )
         async with self._db_lock:
             cursor = await self.connection.execute(
                 f"""
                 SELECT bucket_start AS timestamp, bucket_minutes AS resolution_minutes,
                     weight_minutes, sample_count, {averages}, slow_ticks, {extremes},
-                    heap_max_bytes
+                    heap_max_bytes, {cpu}
                 FROM perf_points
                 WHERE scope_id = ? AND server_id = ? AND bucket_start BETWEEN ? AND ?
                 ORDER BY bucket_start, bucket_minutes
