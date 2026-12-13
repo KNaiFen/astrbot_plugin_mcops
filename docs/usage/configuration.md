@@ -98,7 +98,7 @@ QQ 和群号建议填字符串。多位管理员权限相同，可以交叉创�
 
 当上游误报网络安全或安全策略风控（含 `cyber_policy`、`cybersecurity_risk`、`invalid_prompt`、`content_policy_violation`、`ResponsibleAIPolicyViolation`、官方 Cyber／Daybreak 拦截文案，以及 HTTP 200 响应体内的 `content_filter`／`refusal`／屏蔽提示；不含 429 限流、5xx 过载及常规认证错误）时，`cyber_fallback_action` 控制后续策略：默认 `pause` 会零重试直接暂停（有界场景如验收归档、`/aiask`、群图片识别则停止重试）并通知群内；选择 `fallback` 且配置了 `cyber_provider_id` 时，会发群通知并切换至独立的 Cyber 退避主／备通道继续（按任务粘性持续沿用，Cyber 主再撞风控可切 Cyber 备，主备均撞风控则停止／暂停并通知），且不会先回退到正常备用模型。开启 `enable_cyber_prompt` 后，仅在实际走 Cyber 退避模型时将 `CYBER_AGENTS.md` 拼在全部系统提示词最前方，正常主／备模型不受影响。
 
-执行进度汇报默认不转发到群。主模型按运行时AGENTS.md中的通道约定交流：工作前先对齐边界，推进中分享假设、发现、决策和方向变化，说清已知、未知与下一步；不设固定时间或工具调用次数。手动开启 `forward_progress` 后，程序转发 Responses 明确标记 `phase: commentary` 的助手消息，去掉标题、加粗和行内代码标记以及内部检索引用标记（不向群里插入未解析引用标签）；关闭时commentary只保留本地，不影响必要提问和最终答复。消息完成后即可入群发件箱，不必等整轮模型响应结束，汇报后任务继续。
+执行进度汇报默认不转发到群。主模型按运行时 AGENTS.md 中的通道约定默认静默推进，仅在查明核心致因、结论翻转、改换大方向或真正遇阻时简短同步一句，不播报常规中间采样、内部审核/预览状态或纯预告，也不设固定时间或工具调用次数。手动开启 `forward_progress` 后，程序转发 Responses 明确标记 `phase: commentary` 的助手消息，去掉标题、加粗和行内代码标记以及内部检索引用标记（不向群里插入未解析引用标签）；关闭时commentary只保留本地，不影响必要提问和最终答复。消息完成后即可入群发件箱，不必等整轮模型响应结束，汇报后任务继续。
 
 中途进度不提问，也不包含最终答复。只有确实缺少用户信息或需管理员拍板才能继续时才通过`mc_say`合并提问，入箱后即转入等待并结束本轮，同轮不再附带发送 `final`；结论和验收请求使用final通道，在Responses中对应`phase: final_answer`。最终答复应独立完整，无需回看进度。检索链接和引用留在本地记录。
 
