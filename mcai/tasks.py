@@ -37,6 +37,7 @@ from .plans import (
     plan_text,
     validate_group_console_command,
 )
+from .query_cli import model_query_result
 from .review import digest
 from .tool_results import RESULT_CHAR_LIMIT, model_result, plain_output
 from .web import WebPages
@@ -3069,12 +3070,15 @@ class Tasks:
                 and result["status"] == "completed"
                 and result["complete"]
                 and not result["items"]
+                and not result.get("continuation")
             ):
                 formatted = (
                     plain_output(result)
                     if result["status"] == "unavailable"
-                    else model_result(
-                        "mc_job_read", {"job_id": key, "after": cursor}, result
+                    else model_query_result(
+                        model_result(
+                            "mc_job_read", {"job_id": key, "after": cursor}, result
+                        )
                     )
                 )
                 prefix = "后台诊断任务结束："

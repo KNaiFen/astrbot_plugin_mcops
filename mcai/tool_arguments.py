@@ -81,6 +81,33 @@ FIELDS = {
     "mc_profile": {"type": "object_type"},
 }
 CHECK = {"pattern": "query", "forbid": "forbid_query", "after": "cursor", **COMMON}
+BACKGROUND_QUERY_TOOLS = {
+    "files_query": "mc_files",
+    "jar_query": "mc_jar",
+    "logs": "mc_logs",
+}
+QUERY_POSITIONS = ("offset", "start_line", "after_file", "after_line")
+
+
+def query_position(action, arguments):
+    mode = arguments.get("mode")
+    if (action == "files_query" and mode == "search") or action == "logs":
+        return {
+            key: arguments[key]
+            for key in ("after_file", "after_line")
+            if key in arguments
+        }
+    if (
+        (action == "files_query" and mode == "read")
+        or (action == "jar_query" and mode in ("search", "symbols", "read"))
+        or (
+            action in ("nbt_query", "region_query")
+            and mode in (None, "read")
+            and arguments.get("view") == "value"
+        )
+    ) and arguments.get("offset", 0) > 0:
+        return {"offset": arguments["offset"]}
+    return {}
 
 
 def field_names(tool, context=()):

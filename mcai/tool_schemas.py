@@ -8,6 +8,14 @@ from .tool_arguments import CHECK, describe_arguments, field_names, model_schema
 STRING = {"type": "string"}
 ENVIRONMENT = {"type": "string", "enum": ["production", "test"]}
 INTEGER = {"type": "integer", "minimum": 0}
+SCAN_CURSOR = {
+    "after_file": {
+        "type": "string",
+        "minLength": 1,
+        "description": "使用上一页返回的文件游标",
+    },
+    "after_line": {**INTEGER, "description": "文件内行号游标，必须配合 after_file"},
+}
 NBT_PATH = {"$ref": "#/$defs/nbt_path"}
 PAGE = {"after": INTEGER, "limit": {"type": "integer", "minimum": 1, "maximum": 100}}
 WORKSPACE_JAR = {"path": STRING, "download_id": STRING, "nested_jar": STRING}
@@ -1045,6 +1053,7 @@ TOOLS = [
                         "glob": STRING,
                         "contains": STRING,
                         "limit": PAGE["limit"],
+                        "offset": INTEGER,
                         "preview": {"type": "boolean"},
                         "preview_limit": {
                             "type": "integer",
@@ -1075,6 +1084,7 @@ TOOLS = [
                         "glob": STRING,
                         "limit": PAGE["limit"],
                         "include_nested": {"type": "boolean"},
+                        "offset": INTEGER,
                     },
                     ("query",),
                 ),
@@ -1085,6 +1095,7 @@ TOOLS = [
                         "right_path": STRING,
                         "right_download_id": STRING,
                         "limit": PAGE["limit"],
+                        "offset": INTEGER,
                     },
                     (),
                 ),
@@ -1120,6 +1131,7 @@ TOOLS = [
                         "namespace": STRING,
                         "target_namespace": STRING,
                         "limit": PAGE["limit"],
+                        "offset": INTEGER,
                     },
                     ("query",),
                 ),
@@ -1194,6 +1206,7 @@ TOOLS = [
                         "before": {"type": "integer", "minimum": 0, "maximum": 50},
                         "after": {"type": "integer", "minimum": 0, "maximum": 50},
                         "result": {"enum": ["lines", "files", "count"]},
+                        **SCAN_CURSOR,
                     },
                     ("pattern", "query"),
                 ),
@@ -1214,6 +1227,7 @@ TOOLS = [
                         "path": STRING,
                         "start_line": {"type": "integer", "minimum": 1},
                         "line_count": {"type": "integer", "minimum": 1},
+                        "offset": {**INTEGER, "description": "单行字符偏移，默认 0"},
                         "encoding": STRING,
                     },
                     ("path",),
@@ -1231,6 +1245,7 @@ TOOLS = [
                     {
                         "query": STRING,
                         "view": {"enum": ["events", "value"]},
+                        **SCAN_CURSOR,
                         "pattern": STRING,
                         "regex": {"type": "boolean"},
                         "case_sensitive": {"type": "boolean"},
@@ -1250,6 +1265,7 @@ TOOLS = [
                             "maximum": 720,
                             "default": 72,
                         },
+                        **SCAN_CURSOR,
                         "start_time": STRING,
                         "end_time": STRING,
                         "player": {"type": "string", "pattern": "^[A-Za-z0-9_]{1,32}$"},
@@ -2137,6 +2153,7 @@ QUERY_TOOLS["mc_jar"] = (
                     **JAR_QUERY_PATH,
                     "entry": {**STRING, "minLength": 1, "maxLength": 1024},
                     "start_line": {"type": "integer", "minimum": 1, "default": 1},
+                    "offset": {**INTEGER, "description": "单行字符偏移，默认 0"},
                     "line_count": {
                         "type": "integer",
                         "minimum": 1,
@@ -2147,7 +2164,12 @@ QUERY_TOOLS["mc_jar"] = (
                 ("path", "entry"),
             ),
             "symbols": (
-                {**JAR_QUERY_PATH, "class_names": WORKSPACE_CLASSES},
+                {
+                    **JAR_QUERY_PATH,
+                    "class_names": WORKSPACE_CLASSES,
+                    "offset": INTEGER,
+                    "limit": {**PAGE["limit"], "maximum": 200, "default": 100},
+                },
                 ("path", "class_names"),
             ),
             "search": (
@@ -2164,6 +2186,7 @@ QUERY_TOOLS["mc_jar"] = (
                     "glob": JAR_QUERY_GLOB,
                     "include_nested": {"type": "boolean"},
                     "limit": {**PAGE["limit"], "default": 50},
+                    "offset": INTEGER,
                 },
                 ("path", "query"),
             ),

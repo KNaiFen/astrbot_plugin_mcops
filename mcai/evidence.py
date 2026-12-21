@@ -178,7 +178,31 @@ def describe_tag(
     tag, view="value", offset=0, limit=100, *, byte_limit=NBT_PAGE_BYTES, **fields
 ):
     if view == "value":
-        result = {**snbt_fields(tag), **fields}
+        if offset and not isinstance(tag, nbtlib.String):
+            raise ValueError("value 视图的 offset 仅适用于 NBT String")
+        value = (
+            {}
+            if offset
+            else snbt_fields(tag, children=not isinstance(tag, nbtlib.String))
+        )
+        if isinstance(tag, nbtlib.String) and "snbt" not in value:
+            remaining = NBT_SNBT_BYTES
+            end = offset
+            for character in tag[offset:]:
+                remaining -= json_size(character) - 2
+                if remaining < 0:
+                    break
+                end += 1
+            value = {
+                "type": "String",
+                "text": tag[offset:end],
+                "offset": offset,
+                "characters": len(tag),
+                "next_offset": end if end < len(tag) else None,
+                "truncated": end < len(tag),
+                "note": "offset 按 Unicode 码点计算；按 next_offset 续读字符串。",
+            }
+        result = {**value, **fields}
         if json_size(result) > byte_limit:
             raise ValueError("NBT 结果超过分页上限，请缩小到更具体的路径")
         return result

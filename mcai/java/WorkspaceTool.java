@@ -58,6 +58,8 @@ public final class WorkspaceTool {
         var searchIds = search.stream().mapToInt(n -> namespace(tree, n)).toArray();
         show.forEach(n -> namespace(tree, n));
         int limit = Integer.parseInt(args[6]), hits = 0, budget = 6500;
+        int offset = args.length > 7 ? Integer.parseInt(args[7]) : 0;
+        boolean full = false;
         var rows = new ArrayList<Map<String, Object>>();
         for (var owner : tree.getClasses()) {
             for (String type : List.of("class", "field", "method")) {
@@ -82,7 +84,7 @@ public final class WorkspaceTool {
                     }
                     if (!found) continue;
                     hits++;
-                    if (rows.size() >= limit || budget <= 0) continue;
+                    if (hits <= offset || full) continue;
                     var row = new LinkedHashMap<String, Object>();
                     row.put("kind", type);
                     var elementNames = new LinkedHashMap<String, String>();
@@ -99,13 +101,21 @@ public final class WorkspaceTool {
                     row.put("names", elementNames);
                     row.put("owner", member == null ? null : owners);
                     row.put("descriptors", member == null ? null : descriptors);
-                    budget -= json(row).length() + 1;
-                    if (budget >= 0) rows.add(row);
+                    int size = json(row).length() + 1;
+                    if (!rows.isEmpty() && (rows.size() >= limit || size > budget)) {
+                        full = true;
+                        continue;
+                    }
+                    budget -= size;
+                    rows.add(row);
                 }
             }
         }
-        return Map.of("namespaces", names, "matches", rows, "total_hits", hits,
-            "truncated", hits > rows.size());
+        var result = new LinkedHashMap<String, Object>(Map.of(
+            "namespaces", names, "matches", rows, "total_hits", hits,
+            "offset", offset, "truncated", full));
+        result.put("next_offset", full ? offset + rows.size() : null);
+        return result;
     }
 
     private static Map<String, Object> remap(MemoryMappingTree tree, String[] args) throws IOException {

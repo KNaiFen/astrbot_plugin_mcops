@@ -255,28 +255,32 @@ def search_jar(path, args, limit, *, cancelled=None, exclude=None):
     except re.error as error:
         raise ValueError(f"query 正则无效：{error}") from error
     scope, glob = args.get("scope", "all"), args.get("glob", "*")
+    offset = args.get("offset", 0)
     result = {
         "matches": [],
+        "offset": offset,
         "matched_entries": 0,
         "total_hits": 0,
-        "truncated": False,
+        "scan_truncated": False,
         "scanned_classes": 0,
         "scanned_resources": 0,
         "nested_jars": [],
         "parse_errors": [],
     }
     budget = 6800
+    metadata_budget = {"parse_errors": 1100, "nested_jars": 950}
+    page_full = False
 
     def append(key, row):
-        nonlocal budget
         size = len(json.dumps(row, ensure_ascii=False)) + 2
-        if size > budget:
-            result["truncated"] = True
+        if size > metadata_budget[key]:
+            result["metadata_truncated"] = True
             return
-        budget -= size
+        metadata_budget[key] -= size
         result[key].append(row)
 
     def scan(jar, entries, nested):
+        nonlocal budget, page_full
         for item in entries:
             if cancelled is not None and cancelled():
                 return
@@ -297,7 +301,7 @@ def search_jar(path, args, limit, *, cancelled=None, exclude=None):
                     if len(result["parse_errors"]) < 30:
                         append("parse_errors", {**location, "error": str(error)[:200]})
                     else:
-                        result["truncated"] = True
+                        result["metadata_truncated"] = True
                     continue
             elif scope != "classes" and not binary_entry(name):
                 with jar.open(item) as stream:
@@ -306,7 +310,7 @@ def search_jar(path, args, limit, *, cancelled=None, exclude=None):
                 if not is_text(contents):
                     continue
                 if item.file_size > 2 * MIB:
-                    result["truncated"] = True
+                    result["scan_truncated"] = True
                 result["scanned_resources"] += 1
                 symbols = (
                     ("resource", line, number)
@@ -322,8 +326,7 @@ def search_jar(path, args, limit, *, cancelled=None, exclude=None):
                     continue
                 result["total_hits"] += 1
                 matched = True
-                if len(result["matches"]) >= limit:
-                    result["truncated"] = True
+                if result["total_hits"] <= offset or page_full:
                     continue
                 start = max(0, hit.start() - 90)
                 snippet = value[start : start + 280]
@@ -336,7 +339,14 @@ def search_jar(path, args, limit, *, cancelled=None, exclude=None):
                 }
                 if kind == "resource":
                     row["line"] = detail
-                append("matches", row)
+                size = len(json.dumps(row, ensure_ascii=False)) + 2
+                if result["matches"] and (
+                    len(result["matches"]) >= limit or size > budget
+                ):
+                    page_full = True
+                    continue
+                result["matches"].append(row)
+                budget -= size
             result["matched_entries"] += matched
 
     specified = args.get("nested_jar")
@@ -372,7 +382,9 @@ def search_jar(path, args, limit, *, cancelled=None, exclude=None):
                             {"nested_jar": name, "error": str(error)[:200]},
                         )
                     else:
-                        result["truncated"] = True
+                        result["metadata_truncated"] = True
+    end = offset + len(result["matches"])
+    result.update(next_offset=end if page_full else None, truncated=page_full)
     return result
 
 

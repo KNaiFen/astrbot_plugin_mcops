@@ -2,7 +2,6 @@
 
 import asyncio
 import copy
-import ipaddress
 import json
 import math
 import re
@@ -51,26 +50,34 @@ from .agent_runtime import (
 )
 from .astrbot_agent import McTool, McToolSet
 from .client import RemoteError
-from .queries import PRIVATE_KEY_RE, is_sensitive_path
+from .evidence import evidence_view
 from .query_cli import (
     QueryHelp,
+    model_query_result,
     parse_query,
-    query_argv,
     query_compat_result,
     query_operation,
     query_upgrade_message,
 )
-from .tool_arguments import arguments_for, model_continuations
+from .text_files import (
+    IPV4_RE,
+    IPV6_CANDIDATE_RE,
+    _is_valid_ipv6,
+    is_sensitive_path,
+    redact_ask_text,
+    sanitize_ask_data,
+)
+from .tool_arguments import arguments_for
 from .tool_help import tool_help
-from .tool_results import model_result
-from .tool_schemas import QUERY_TOOLS, STRING, TOOLS, contract
+from .tool_results import PAGE_CHAR_LIMIT, console_continuations, model_result
+from .tool_schemas import STRING, TOOLS, contract
 from .tracing import trace_event, traced_provider
 
 ASK_STEPS = 10
 ASK_TIMEOUT = 180
 ASK_RETRY_ATTEMPTS = 3
 ASK_RETRY_MAX_DELAY = 10.0
-ASK_RESULT_CHAR_LIMIT = 12_000
+ASK_RESULT_CHAR_LIMIT = PAGE_CHAR_LIMIT
 TREND_DESCRIPTION = (
     "查询所选服在本群监控中的历史在线人数。默认最近24小时；可用 hours（1–720）"
     "或 start_time、end_time 指定 ISO 时间窗（最长30天，按北京时间）；"
@@ -127,46 +134,6 @@ BACKGROUND = {
     "diagnostics",
     "inventory",
 }
-IPV4_RE = re.compile(
-    r"(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}"
-    r"(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?::\d{1,5})?(?![\d.])"
-)
-IPV6_CANDIDATE_RE = re.compile(
-    r"(?<![A-Za-z0-9_.])"
-    r"(?:\[(?P<bracketed>[0-9a-fA-F:.]{2,45}(?:%[A-Za-z0-9_.-]+)?)\](?::\d{1,5})?"
-    r"|(?P<plain>(?:[0-9a-fA-F]{0,4}:){2,7}[0-9a-fA-F:.]{1,15}(?:%[A-Za-z0-9_.-]+)?))"
-    r"(?![A-Za-z0-9_.:])"
-)
-HOST_USER_PATH_RE = re.compile(
-    r"([A-Za-z]:[/\\]Users[/\\]|/Users/|/home/)([^/\\:\s\"']+)", re.I
-)
-URI_CRED_RE = re.compile(r"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@:\"']+:[^\s/@\"']+)@")
-BEARER_RE = re.compile(r"\b(Bearer)\s+[A-Za-z0-9._~+/=-]{8,}", re.I)
-PREFIXED_SECRET_RE = re.compile(
-    r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,})\b"
-)
-_SECRET_KEY_BODY = (
-    r"(?:password|passwd|pwd|secret|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|"
-    r"private[_-]?key|auth[_-]?token|access[_-]?token|refresh[_-]?token|bot[_-]?token|"
-    r"webhook[_-]?url|passphrase|credential|credentials)"
-)
-KV_SECRET_RE = re.compile(
-    r"(?im)("
-    r"(?:^[-*\s]*[\"']?(?:[A-Za-z0-9_.-]*[._-])?(?:"
-    + _SECRET_KEY_BODY
-    + r"|token)[\"']?"
-    r"|(?<![A-Za-z0-9_.-])(?:[\"'](?:[A-Za-z0-9_.-]*[._-])?(?:"
-    + _SECRET_KEY_BODY
-    + r"|token)[\"']"
-    r"|(?:[A-Za-z0-9_.-]*[._-])"
-    + _SECRET_KEY_BODY
-    + r"|"
-    + _SECRET_KEY_BODY
-    + r"|token|(?:[A-Za-z0-9_.-]*[._-])token))"
-    r"\s*[:=]\s*)"
-    r"(?:\"([^\r\n\"]*)\"|'([^\r\n']*)'|([^\s,;#\r\n}\]]+))"
-)
-SENSITIVE_KEY_RE = re.compile(r"(?:^|[._-])(?:" + _SECRET_KEY_BODY + r"|token)$", re.I)
 IP_QUERY_RE = re.compile(
     r"(?:\d{1,3}|\\d(?:\{[^}]+\}|\+|\*)?|\[[0-9-]+\])\s*(?:\\\.|\.)\s*"
     r"(?:\d{1,3}|\\d(?:\{[^}]+\}|\+|\*)?|\[[0-9-]+\])\s*(?:\\\.|\.)\s*"
@@ -176,75 +143,6 @@ SENSITIVE_QUERY_RE = re.compile(
     r"(?:rcon\\?\.password|banned-ips|\b(?:password|passwd|secret_key|api[_-]?key|private[ _-]?key|client[_-]?secret|access[_-]?token|auth[_-]?token)\b)",
     re.I,
 )
-VERSION_KEYS = frozenset(
-    {
-        "version",
-        "versions",
-        "game_version",
-        "loader_version",
-        "probe_version",
-        "mc_version",
-        "java_version",
-        "protocol",
-        "protocol_version",
-    }
-)
-STATUS_HIDDEN_KEYS = frozenset(
-    {"directory", "canonical_directory", "configured_java", "world_tools_java"}
-)
-
-
-def _is_valid_ipv6(candidate):
-    address = candidate.split("%", 1)[0]
-    if not any(ch in "0123456789abcdefABCDEF" for ch in address):
-        return False
-    try:
-        ipaddress.IPv6Address(address)
-        return True
-    except ValueError:
-        return False
-
-
-def _replace_ipv6(match):
-    candidate = match.group("bracketed") or match.group("plain") or ""
-    return "[已脱敏IP]" if _is_valid_ipv6(candidate) else match.group(0)
-
-
-def _replace_kv_secret(match):
-    prefix = match.group(1)
-    if match.group(2) is not None:
-        raw = match.group(2)
-        if not raw.strip() or raw.strip().lower() in {"null", "none", "true", "false"}:
-            return match.group(0)
-        return f'{prefix}"[已脱敏]"'
-    if match.group(3) is not None:
-        raw = match.group(3)
-        if not raw.strip() or raw.strip().lower() in {"null", "none", "true", "false"}:
-            return match.group(0)
-        return f"{prefix}'[已脱敏]'"
-    raw = match.group(4) or ""
-    if not raw.strip() or raw.strip().lower() in {"null", "none", "true", "false"}:
-        return match.group(0)
-    return f"{prefix}[已脱敏]"
-
-
-def redact_ask_text(text, *, preserve_versions=False):
-    if not text:
-        return text
-    text = PRIVATE_KEY_RE.sub("[已脱敏私钥]", text)
-    text = IPV6_CANDIDATE_RE.sub(_replace_ipv6, text)
-    if not preserve_versions:
-        text = IPV4_RE.sub("[已脱敏IP]", text)
-    text = HOST_USER_PATH_RE.sub(r"\1[已脱敏]", text)
-    text = URI_CRED_RE.sub(r"\1[已脱敏]@", text)
-    text = BEARER_RE.sub(r"\1 [已脱敏]", text)
-    text = PREFIXED_SECRET_RE.sub("[已脱敏]", text)
-    text = KV_SECRET_RE.sub(_replace_kv_secret, text)
-    return text
-
-
-def is_sensitive_key(key):
-    return bool(isinstance(key, str) and SENSITIVE_KEY_RE.search(key.strip()))
 
 
 def check_ask_query(query):
@@ -259,106 +157,127 @@ def check_ask_query(query):
         raise ValueError("只读问答不允许检索密钥、密码或封禁 IP 信息。")
 
 
-def sanitize_ask_data(value, *, key=None, hide_status_paths=False):
-    if isinstance(value, str):
-        if value.lstrip().startswith(("{", "[")):
-            try:
-                structured = json.loads(value)
-            except json.JSONDecodeError:
-                pass
-            else:
-                if isinstance(structured, (dict, list)):
-                    return json.dumps(
-                        sanitize_ask_data(
-                            structured, hide_status_paths=hide_status_paths
-                        ),
-                        ensure_ascii=False,
-                    )
-        return redact_ask_text(
-            value, preserve_versions=bool(key and key.lower() in VERSION_KEYS)
-        )
-    if isinstance(value, list):
-        return [
-            sanitize_ask_data(item, key=key, hide_status_paths=hide_status_paths)
-            for item in value
-        ]
-    if isinstance(value, dict):
-        if isinstance(value.get("path"), str) and is_sensitive_path(value["path"]):
-            return {
-                "path": redact_ask_text(value["path"]),
-                "redacted": True,
-                "text": "[已屏蔽敏感文件]",
-            }
-        cleaned = {}
-        for item_key, item_value in value.items():
-            if hide_status_paths and item_key in STATUS_HIDDEN_KEYS:
-                continue
-            safe_key = (
-                redact_ask_text(item_key) if isinstance(item_key, str) else item_key
-            )
-            if is_sensitive_key(item_key):
-                if isinstance(item_value, str):
-                    cleaned[safe_key] = (
-                        "[已脱敏]"
-                        if item_value.strip()
-                        and item_value.strip().lower() not in {"null", "none"}
-                        else item_value
-                    )
-                    continue
-                if isinstance(item_value, (int, float)) and not isinstance(
-                    item_value, bool
-                ):
-                    cleaned[safe_key] = "[已脱敏]"
-                    continue
-            cleaned[safe_key] = sanitize_ask_data(
-                item_value,
-                key=item_key if isinstance(item_key, str) else None,
-                hide_status_paths=hide_status_paths,
-            )
-        return cleaned
-    return value
+def bounded_ask_result(result, arguments=None):
+    def size(value):
+        return len(json.dumps(value, ensure_ascii=False))
 
-
-def bounded_ask_result(result):
-    encoded = json.dumps(result, ensure_ascii=False)
-    original = len(encoded)
+    original = size(result)
     if original <= ASK_RESULT_CHAR_LIMIT:
         return result
 
-    def clip(value):
-        half = ASK_RESULT_CHAR_LIMIT // 4
-        if isinstance(value, str) and len(value) > 2 * half:
-            return f"{value[:half]}\n…（省略 {len(value) - 2 * half} 字符）…\n{value[-half:]}"
-        if isinstance(value, list):
-            if len(value) > 10:
-                value = [*value[:5], f"…（省略 {len(value) - 10} 项）…", *value[-5:]]
-            return [clip(item) for item in value]
-        if isinstance(value, dict):
-            return {key: clip(item) for key, item in value.items()}
-        return value
+    arguments = arguments or {}
+    clipped = {**result, "truncated": True, "original_characters": original}
+    data = result.get("data")
+    job_page = console_page = False
+    if (
+        isinstance(data, dict)
+        and isinstance(items := data.get("items"), list)
+        and items
+    ):
+        job_page = "job_id" in data and all(
+            isinstance(row, dict) and "seq" in row for row in items
+        )
+        console_page = {"session_id", "pending_reads"} <= data.keys()
+        if job_page or console_page:
+            first = {**data, "items": items[:1]}
+            for end in range(len(items), 0, -1):
+                page = {**data, "items": items[:end]}
+                if end < len(items):
+                    if job_page:
+                        cursor = items[end - 1]["seq"]
+                        page.update(cursor=cursor, next_cursor=cursor, complete=False)
+                        clipped["next_call"] = {
+                            "name": "mc_job_wait"
+                            if page["status"] in ACTIVE
+                            else "mc_job_read",
+                            "arguments": {"job_id": page["job_id"], "cursor": cursor},
+                        }
+                    else:
+                        cursor = max(
+                            (
+                                row["seq"]
+                                for row in page["items"]
+                                if not row.get("partial")
+                            ),
+                            default=arguments.get("cursor", 0),
+                        )
+                        clipped["next_call"] = console_continuations(
+                            page, arguments, cursor=cursor
+                        )[0]
+                clipped["data"] = page
+                first = page
+                if size(clipped) <= ASK_RESULT_CHAR_LIMIT:
+                    return clipped
+            data = first
 
-    clipped = {
-        key: value if key == "next_call" else clip(value)
-        for key, value in result.items()
+    keep = {
+        "job_id",
+        "operation_id",
+        "status",
+        "cursor",
+        "next_cursor",
+        "complete",
+        "details",
+        "session_id",
+        "reference",
+        "pending_reads",
+        "events_complete",
+        "offset",
+        "next_offset",
+        "next_start_line",
+        "next_after_file",
+        "next_after_line",
+        "path",
+        "line",
+        "characters",
+        "view",
+        "type",
+        "result_path",
     }
-    clipped.update(truncated=True, original_characters=original)
-    if len(json.dumps(clipped, ensure_ascii=False)) <= ASK_RESULT_CHAR_LIMIT:
-        return clipped
-
-    encoded = redact_ask_text(encoded)
-    half = ASK_RESULT_CHAR_LIMIT // 2
+    clipped["message"] = "结果超出上下文预算，以下是结构化证据摘要。"
+    payload = data
+    if isinstance(data, dict):
+        clipped["data"] = {key: value for key, value in data.items() if key in keep}
+        payload = {key: value for key, value in data.items() if key not in keep}
+        if job_page or console_page:
+            first = data["items"][0]
+            body = first["body"]
+            row = {
+                **first,
+                "body": {key: value for key, value in body.items() if key in keep},
+            }
+            clipped["data"]["items"] = [row]
+            payload = {key: value for key, value in body.items() if key not in keep}
+            if console_page:
+                line = {
+                    "name": "mc_console_line",
+                    "arguments": {
+                        "session_id": data["session_id"],
+                        "seq": first["seq"],
+                        "offset": 0,
+                    },
+                }
+                clipped["data"]["pending_reads"] = [
+                    line,
+                    *(
+                        call
+                        for call in data["pending_reads"]
+                        if call["name"] != "mc_console_line"
+                    ),
+                ]
+                clipped["data"]["complete"] = False
+                clipped["next_call"] = line
+    else:
+        clipped["data"] = {}
+    limit = min(6000, ASK_RESULT_CHAR_LIMIT - size(clipped) - 32)
     while True:
-        clipped = {
-            "ok": result.get("ok", True),
-            "truncated": True,
-            "original_characters": original,
-            "head": encoded[:half],
-            "tail": encoded[-half:],
-            "message": "结果过长已做头尾截断，请缩小查询范围或分页读取。",
-        }
-        if len(json.dumps(clipped, ensure_ascii=False)) <= ASK_RESULT_CHAR_LIMIT:
+        if limit < 256:
             return clipped
-        half //= 2
+        view = evidence_view(payload, limit)
+        candidate = {**clipped, "data": {**clipped["data"], "overview": view}}
+        if size(candidate) <= ASK_RESULT_CHAR_LIMIT:
+            return candidate
+        limit //= 2
 
 
 def state_text(row, *, prefix="MC "):
@@ -1020,8 +939,10 @@ async def run_question(
         try:
             result = await reads.call(selected, action, arguments)
         except RemoteError as exc:
-            if message := query_upgrade_message(action, arguments, exc):
-                raise RemoteError(message, operation=exc.operation) from exc
+            if query_upgrade_message(action, arguments, exc):
+                return query_compat_result(
+                    action, arguments, {"status": "failed", "error": str(exc)}
+                )
             raise
         return query_compat_result(action, arguments, result)
 
@@ -1038,21 +959,13 @@ async def run_question(
             result_name, result_arguments = name, arguments
             if name == "mc_query" and "help" not in raw_result:
                 result_name, result_arguments = parse_query(arguments["argv"])
-            result = model_continuations(
+            result = model_query_result(
                 model_result(
                     result_name,
                     arguments_for(result_name, result_arguments, internal=True),
                     raw_result,
                 )
             )
-            next_call = result.get("next_call")
-            if next_call and next_call["name"] in QUERY_TOOLS:
-                next_call.update(
-                    name="mc_query",
-                    arguments={
-                        "argv": query_argv(next_call["name"], next_call["arguments"])
-                    },
-                )
             result = sanitize_ask_data(
                 result,
                 hide_status_paths=name in ("mc_status", "mc_inventory")
@@ -1072,7 +985,7 @@ async def run_question(
                     )
                 },
             }
-        result = bounded_ask_result(result)
+        result = bounded_ask_result(result, arguments)
         trace_event(
             tasks.store,
             "ask_tool",

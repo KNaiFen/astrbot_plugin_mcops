@@ -11,14 +11,24 @@ import zlib
 from collections import deque
 from contextlib import closing
 from fnmatch import fnmatchcase
+from itertools import islice
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from zipfile import BadZipFile
 
 from jsonschema import ValidationError, validate
 
 from .evidence import json_size
+from .jobs import JOB_ITEMS_CHAR_LIMIT
 from .paths import resolve_file
-from .text_files import BOMS, patch_text
+from .text_files import (
+    BOMS,
+    PRIVATE_KEY_MARKER_RE,
+    is_sensitive_path,
+    patch_text,
+    redact_private_key_line,
+    sanitize_ask_data,
+)
+from .tool_results import plain_output
 from .tool_schemas import QUERY_TOOLS
 from .workspace_jar import (
     MIB,
@@ -55,33 +65,6 @@ IGNORED_SCAN_DIRS = frozenset(
     }
 )
 
-SENSITIVE_EXACT_NAMES = frozenset(
-    {
-        "banned-ips.json",
-        "banned-ips.txt",
-        ".env",
-        "authorized_keys",
-        "known_hosts",
-    }
-)
-SENSITIVE_SUFFIXES = frozenset(
-    {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".kdbx", ".ppk"}
-)
-SENSITIVE_NAME_RE = re.compile(
-    r"^(?:\.env\..+|banned-ips.*|id_rsa.*|id_ed25519.*|id_ecdsa.*"
-    r"|(?:.*[._-])?(?:secret|secrets|credential|credentials|password|passwords|passwd)(?:[._-].*)?)$",
-    re.I,
-)
-PRIVATE_KEY_LABEL = r"(?:[A-Z0-9]+[ -])*PRIVATE KEY(?: BLOCK)?"
-PRIVATE_KEY_RE = re.compile(
-    rf"-{{4,5}}\s*BEGIN (?P<label>{PRIVATE_KEY_LABEL})\s*-{{4,5}}"
-    r".*?(?:-{4,5}\s*END (?P=label)\s*-{4,5}|\Z)",
-    re.I | re.S,
-)
-PRIVATE_KEY_MARKER_RE = re.compile(
-    rf"-{{4,5}}\s*(BEGIN|END) {PRIVATE_KEY_LABEL}\s*-{{4,5}}", re.I
-)
-
 LOG_HEADER = re.compile(
     r"^(?P<bracket>\[)?(?:(?P<iso>\d{4}-\d\d-\d\d)[ T]|"
     r"(?P<day>\d{2})(?P<month>1[0-2]|0?[1-9])月(?P<year>\d{4}) )?"
@@ -107,6 +90,8 @@ LOG_MAX_FILES = 256
 LOG_MAX_LINES = 100_000
 LOG_MAX_SCAN_BYTES = 64 * 1024 * 1024
 LOG_MAX_LINE_CHARS = 120_000
+FILE_LINE_CHUNK_CHARS = 8000
+FILE_SCAN_LINE_CHARS = 4 * 1024 * 1024
 LOG_MAX_EVENT_BYTES = 256_000
 LOG_MAX_GROUPS = 1000
 LOG_RESULT_BYTES = 4 * 1024 * 1024
@@ -141,6 +126,8 @@ class _SessionLogInput(io.RawIOBase):
         return True
 
     def readinto(self, buffer):
+        if self.scan is None:
+            return self.stream.readinto(buffer)
         available = LOG_SESSION_MAX_BYTES - self.scan["bytes"]
         if not available:
             if self.stream.read(1):
@@ -159,6 +146,11 @@ class _LogSnapshot(io.RawIOBase):
         return True
 
     def readinto(self, buffer):
+        if self.scan is None:
+            data = self.stream.read(min(len(buffer), self.remaining))
+            buffer[: len(data)] = data
+            self.remaining -= len(data)
+            return len(data)
         available = LOG_MAX_SCAN_BYTES - self.scan.get("source_bytes", 0)
         if self.remaining and not available:
             raise _LogSourceLimit
@@ -230,12 +222,6 @@ def _log_window(source, size, available, encoding, cancelled, lines=None):
     if previous == lf or previous == cr and first != lf:
         source.seek(start)
         return size - start, encoding
-    decoder = (
-        codecs.getincrementaldecoder(encoding)(errors="ignore")
-        if lines is None
-        else None
-    )
-    skipped = 0
     while start < end and not cancelled():
         source.seek(start)
         block = source.read(min(65536 + width, end - start))
@@ -247,10 +233,6 @@ def _log_window(source, size, available, encoding, cancelled, lines=None):
             ),
             None,
         )
-        if decoder is not None:
-            skipped += len(decoder.decode(block[: match.start() if match else 65536]))
-            if skipped > LOG_MAX_LINE_CHARS:
-                raise ValueError("文件单行超过120000字符，请定向缩小文件")
         if match:
             start += match.start() + width
             source.seek(start)
@@ -260,22 +242,61 @@ def _log_window(source, size, available, encoding, cancelled, lines=None):
     return 0, encoding
 
 
-def is_sensitive_path(raw):
-    if not isinstance(raw, str) or not raw.strip():
-        return False
-    for segment in PureWindowsPath(raw).parts:
-        # Check the Win32 base name, including aliases with trailing dots/spaces or ADS.
-        cleaned = segment.split(":", 1)[0].strip().strip("*?").rstrip(" .").lower()
-        if not cleaned:
-            continue
-        if cleaned in SENSITIVE_EXACT_NAMES:
-            return True
-        if any(cleaned.endswith(suffix) for suffix in SENSITIVE_SUFFIXES):
-            return True
-        stem = cleaned.rsplit(".", 1)[0] if "." in cleaned else cleaned
-        if SENSITIVE_NAME_RE.fullmatch(cleaned) or SENSITIVE_NAME_RE.fullmatch(stem):
-            return True
-    return False
+def physical_line(
+    stream, cancelled, keep, *, start=0, consume=None, stop_at=None, key_state=None
+):
+    """Read one physical line; retain only the requested character interval."""
+    chunks, total = [], 0
+    marker_tail = ""
+    while not cancelled():
+        part = stream.readline(32768)
+        if not part:
+            break
+        if consume is not None:
+            consume(part, total == 0)
+        end = part.endswith("\n")
+        if end:
+            part = part[:-1]
+        if key_state is not None:
+            combined = marker_tail + part
+            for marker in PRIVATE_KEY_MARKER_RE.finditer(combined):
+                if marker.end() <= len(marker_tail):
+                    continue
+                if marker[1].upper() == "BEGIN" and not key_state[0]:
+                    key_state[0] = True
+                elif marker[1].upper() == "END" and key_state[0]:
+                    key_state[0] = False
+            marker_tail = combined[-128:]
+        if total < start + keep and total + len(part) > start:
+            chunks.append(part[max(start - total, 0) : start + keep - total])
+        total += len(part)
+        if end or total == 0 or stop_at is not None and total > stop_at:
+            return "".join(chunks), total
+    if total and not cancelled():
+        return "".join(chunks), total
+    return None
+
+
+def line_slice(text, offset, characters, limit):
+    # Escapes can make an 8,000-character slice larger than a job row.
+    budget = 8800
+    text = text[:limit]
+    end = len(text)
+    if len(json.dumps(text, ensure_ascii=False)) - 2 > budget:
+        end = 0
+        for character in text:
+            budget -= len(json.dumps(character, ensure_ascii=False)) - 2
+            if budget < 0:
+                break
+            end += 1
+    next_offset = offset + end if offset + end < characters else None
+    return {
+        "text": text[:end],
+        "offset": offset,
+        "characters": characters,
+        "next_offset": next_offset,
+        "truncated": next_offset is not None,
+    }
 
 
 def jar_rows(directory, args, cancelled):
@@ -353,6 +374,7 @@ def jar_rows(directory, args, cancelled):
                     budget -= size
                 yield {
                     "entries": items,
+                    "offset": offset,
                     "next_offset": next_offset,
                     "truncated": next_offset is not None,
                 }
@@ -371,32 +393,73 @@ def jar_rows(directory, args, cancelled):
                     raise ValueError(f"JAR 条目是二进制文件：{name}")
                 lines = contents.splitlines()
                 start = options.get("start_line", 1)
-                end = min(len(lines), start - 1 + options.get("line_count", 200))
-                result = []
+                offset = options.get("offset", 0)
+                count = options.get("line_count", 1 if offset else 200)
+                if offset and count != 1:
+                    raise ValueError("offset 大于 0 时 line_count 必须为 1")
+                end = min(len(lines), start - 1 + count)
+                result, details = [], []
                 for index in range(start - 1, end):
                     if cancelled():
                         return
                     line = lines[index]
-                    # Clip long lines and keep their line number addressable.
-                    if len(line) > 1000:
-                        line = line[:1000] + "…[行已截断]"
+                    if len(line) > 1000 or offset:
+                        page = line_slice(
+                            line[offset : offset + 1000], offset, len(line), 1000
+                        )
+                        if count == 1:
+                            yield {
+                                "entry": name,
+                                "start_line": start,
+                                "lines": [page["text"]],
+                                "next_start_line": None,
+                                "line_truncated": page["truncated"],
+                                **page,
+                            }
+                            return
+                        line = page["text"]
+                    else:
+                        page = None
                     size = len(json.dumps(line, ensure_ascii=False)) + 2
                     if result and size > budget:
                         break
                     result.append(line)
                     budget -= size
+                    if page:
+                        details.append(
+                            {
+                                "line": index + 1,
+                                "line_truncated": page["truncated"],
+                                "characters": page["characters"],
+                                "next_offset": page["next_offset"],
+                            }
+                        )
+                        budget -= 110
                 next_line = start + len(result)
                 yield {
                     "entry": name,
                     "start_line": start,
                     "lines": result,
                     "next_start_line": next_line if next_line <= len(lines) else None,
+                    **({"line_details": details} if details else {}),
+                    **({"offset": offset} if offset else {}),
                 }
             else:
                 declarations_only = args.get("declarations_only", False) or args.get(
                     "exclude_sensitive", False
                 )
-                for name in class_names(options):
+                names = class_names(options)
+                offset, limit = options.get("offset", 0), options.get("limit", 100)
+                if offset and len(names) != 1:
+                    raise ValueError("只有单个类的 symbols 查询允许 offset 大于 0")
+                declaration_kinds = {
+                    "class",
+                    "super_class",
+                    "interface",
+                    "field",
+                    "method",
+                }
+                for name in names:
                     if cancelled():
                         return
                     entry = name.replace(".", "/") + ".class"
@@ -408,50 +471,46 @@ def jar_rows(directory, args, cancelled):
                     owner, symbols = class_symbols(
                         jar.read(item), declarations_only=declarations_only
                     )
+                    ordered = sorted(
+                        symbols, key=lambda symbol: symbol[0] not in declaration_kinds
+                    )
                     declarations, constants = [], []
-                    truncated = False
-                    for kind, value, detail in symbols:
+                    budget, added = 6800, 0
+                    for kind, value, detail in ordered[offset : offset + limit]:
                         if cancelled():
                             return
-                        declaration = kind in (
-                            "class",
-                            "super_class",
-                            "interface",
-                            "field",
-                            "method",
-                        )
                         row = {"kind": kind, "value": value[:400], "detail": detail}
                         size = len(json.dumps(row, ensure_ascii=False)) + 2
-                        if size > budget or not declaration and len(constants) >= 20:
-                            truncated = True
-                            continue
-                        truncated |= len(value) > 400
+                        if added and size > budget:
+                            break
+                        if len(value) > 400:
+                            row["value_truncated"] = True
                         budget -= size
-                        (declarations if declaration else constants).append(row)
+                        added += 1
+                        (
+                            declarations if kind in declaration_kinds else constants
+                        ).append(row)
+                    next_offset = (
+                        offset + added if offset + added < len(ordered) else None
+                    )
                     yield {
                         "class_name": owner[:240],
                         "declarations": declarations,
                         **({} if declarations_only else {"constant_pool": constants}),
-                        "truncated": truncated or len(owner) > 240,
+                        "offset": offset,
+                        "next_offset": next_offset,
+                        "truncated": next_offset is not None,
+                        **(
+                            {
+                                "class_name_for_next": name,
+                                "note": "仅传该类名并使用 next_offset 继续。",
+                            }
+                            if len(names) > 1 and next_offset is not None
+                            else {}
+                        ),
                     }
     except BadZipFile as error:
         raise ValueError(f"JAR 或 ZIP 归档已损坏：{options['path']}") from error
-
-
-def redact_private_key_line(line, hidden):
-    safe, cursor = [], 0
-    for marker in PRIVATE_KEY_MARKER_RE.finditer(line):
-        if marker[1].upper() == "BEGIN" and not hidden:
-            safe.extend((line[cursor : marker.start()], "[已脱敏私钥]"))
-            hidden = True
-        elif marker[1].upper() == "END" and hidden:
-            hidden = False
-        else:
-            continue
-        cursor = marker.end()
-    if not hidden:
-        safe.append(line[cursor:])
-    return "".join(safe) or "[已脱敏私钥]", hidden
 
 
 def find_files(directory, pattern, excluded=None, *, exclude_sensitive=False):
@@ -528,28 +587,18 @@ def file_rows(directory, args, cancelled=lambda: False):
         _, preview = patch_text(path, args)
         yield preview
     elif mode == "search":
-        counts = {}
-        for row in log_rows(
-            directory, {**args, "pattern": args.get("pattern", "**/*")}, cancelled
-        ):
-            if "error" in row or row.get("partial"):
-                yield row
-            elif args.get("result", "lines") == "lines":
-                yield row
-            elif row.get("matched"):
-                counts[row["path"]] = counts.get(row["path"], 0) + 1
-        for name, count in counts.items():
-            yield {
-                "path": name,
-                **({"count": count} if args["result"] == "count" else {}),
-            }
+        yield from log_rows(directory, args, cancelled, file_search=True)
     elif mode in ("read", "tail"):
         if cancelled():
             return
         size = path.stat().st_size
-        window = size > LOG_MAX_SCAN_BYTES
-        if window and mode == "read":
-            raise ValueError("文件读取超过64MiB，请缩小文件后重试")
+        window = mode == "tail" and size > LOG_MAX_SCAN_BYTES
+        offset, start = args.get("offset", 0), args.get("start_line", 1)
+        count = args.get("line_count", 1 if offset else 100)
+        if offset < 0:
+            raise ValueError("offset 不得为负")
+        if offset and count != 1:
+            raise ValueError("offset 大于 0 时 line_count 必须为 1")
         scan = {}
         encoding = args.get("encoding", "utf-8")
         with shared_binary(path) as source:
@@ -560,33 +609,52 @@ def file_rows(directory, args, cancelled=lambda: False):
             stream = io.TextIOWrapper(
                 io.BufferedReader(_LogSnapshot(source, size, scan)), encoding=encoding
             )
-            tail = deque(maxlen=args.get("line_count", 100))
+            tail = deque(maxlen=count)
+            sensitive = args.get("exclude_sensitive", False)
             hidden = False
-            number = scanned_chars = 0
-            while not cancelled():
-                line = stream.readline(LOG_MAX_LINE_CHARS + 1)
-                if not line:
+            number = 0
+            while not cancelled() and (mode == "tail" or number < start + count - 1):
+                key_state = [hidden] if sensitive else None
+                try:
+                    row_line = physical_line(
+                        stream,
+                        cancelled,
+                        FILE_SCAN_LINE_CHARS if sensitive else FILE_LINE_CHUNK_CHARS,
+                        start=0 if sensitive else offset,
+                        key_state=key_state,
+                    )
+                except _LogSourceLimit:
+                    raise ValueError("文件扫描超过64MiB上限，请缩小文件") from None
+                if row_line is None:
                     break
                 number += 1
-                scanned_chars += len(line)
-                if len(line) > LOG_MAX_LINE_CHARS:
-                    raise ValueError("文件单行超过120000字符，请定向缩小文件")
-                if scanned_chars > LOG_MAX_SCAN_BYTES:
-                    raise ValueError("文件扫描超过64MiB字符上限，请缩小文件")
-                if args.get("exclude_sensitive"):
-                    line, hidden = redact_private_key_line(line, hidden)
-                if number < args.get("start_line", 1):
-                    continue
-                if mode == "read" and number >= args.get("start_line", 1) + args.get(
-                    "line_count", 100
-                ):
-                    break
+                line, characters = row_line
                 row = {
                     "path": args["path"],
                     "line": None if window else number,
-                    "text": line.rstrip("\r\n"),
                     **({"tail_window": True} if window else {}),
                 }
+                if sensitive:
+                    if characters > FILE_SCAN_LINE_CHARS:
+                        hidden = key_state[0]
+                        row["note"] = "单行超过安全脱敏上限，未返回正文。"
+                    else:
+                        line, hidden = redact_private_key_line(
+                            plain_output(line), hidden
+                        )
+                        line = sanitize_ask_data(line)
+                        characters = len(line)
+                        line = line[offset : offset + FILE_LINE_CHUNK_CHARS]
+                if number < start:
+                    continue
+                if "note" not in row:
+                    page = line_slice(line, offset, characters, FILE_LINE_CHUNK_CHARS)
+                    if window and page["truncated"]:
+                        row["note"] = "尾部窗口没有原始行号，无法按行续读。"
+                        page["next_offset"] = None
+                    elif page["truncated"] and (mode == "tail" or count > 1):
+                        row["note"] = "用 files read 指定该行和 next_offset 继续读取。"
+                    row.update(page if offset or page["truncated"] else {"text": line})
                 if mode == "tail":
                     tail.append(row)
                 else:
@@ -595,7 +663,7 @@ def file_rows(directory, args, cancelled=lambda: False):
                 # Leave room for event envelopes and the first-row ordering marker.
                 sizes = [len(json.dumps(row, ensure_ascii=False)) + 40 for row in tail]
                 total = sum(sizes)
-                if len(tail) <= 100 and total <= min(14000, 12000 + 40 * len(tail)):
+                if len(tail) <= 100 and total <= JOB_ITEMS_CHAR_LIMIT - 128:
                     yield from tail
                     return
                 rows = list(tail)
@@ -603,7 +671,9 @@ def file_rows(directory, args, cancelled=lambda: False):
                 while end and not cancelled():
                     start, size = end - 1, sizes[end - 1]
                     while (
-                        start and end - start < 100 and size + sizes[start - 1] <= 12000
+                        start
+                        and end - start < 100
+                        and size + sizes[start - 1] <= JOB_ITEMS_CHAR_LIMIT - 128
                     ):
                         start -= 1
                         size += sizes[start]
@@ -614,63 +684,117 @@ def file_rows(directory, args, cancelled=lambda: False):
         raise ValueError("未知文件查询模式")
 
 
-def _log_rows(directory, args, cancelled, scan):
+def scan_resume(directory, paths, args, *, allow_lines):
+    filename, line = args.get("after_file"), args.get("after_line")
+    if line is not None and (not filename or not allow_lines):
+        raise ValueError("after_line 必须配合 after_file，且仅支持可按行续扫的视图")
+    if filename is None:
+        return 0
+    for index, path in enumerate(paths):
+        if path.relative_to(directory).as_posix() == filename:
+            return index if line is not None else index + 1
+    raise ValueError("after_file 不在当前查询的候选文件中")
+
+
+def _log_rows(directory, args, cancelled, scan, *, file_search=False, events=False):
     expression = re.compile(
         args["query"] if args.get("regex") else re.escape(args["query"]),
         0 if args.get("case_sensitive") else re.I,
     )
-    start = (
-        dt.datetime.fromisoformat(args["start_time"])
-        if args.get("start_time")
-        else None
+    start, end = (
+        dt.datetime.fromisoformat(args[key]) if args.get(key) else None
+        for key in ("start_time", "end_time")
     )
-    end = dt.datetime.fromisoformat(args["end_time"]) if args.get("end_time") else None
     if start and start.tzinfo:
         start = start.astimezone().replace(tzinfo=None)
     if end and end.tzinfo:
         end = end.astimezone().replace(tzinfo=None)
-    before, after = args.get("before", 3), args.get("after", 8)
-    scanned_bytes = 0
+    aggregate = file_search and args.get("result", "lines") != "lines"
+    before, after = (
+        (0, 0) if aggregate else (args.get("before", 3), args.get("after", 8))
+    )
     candidates = []
     for path in find_files(
         directory,
-        args.get("pattern", "logs/**/*.log*"),
+        args.get("pattern", "**/*" if file_search else "logs/**/*.log*"),
         exclude_sensitive=args.get("exclude_sensitive", False),
     ):
         if cancelled():
             return
-        candidates.append((path, path.stat()))
-    candidates.sort(
-        key=lambda item: (
-            item[0].name.lower() != "latest.log",
-            -item[1].st_mtime_ns,
-            item[0].relative_to(directory).as_posix(),
-        )
+        try:
+            stat = path.stat()
+        except OSError as exc:
+            yield {
+                "path": path.relative_to(directory).as_posix(),
+                "error": type(exc).__name__,
+            }
+            continue
+        candidates.append((path, stat))
+
+    def order(item):
+        path, stat = item
+        name = path.relative_to(directory).as_posix()
+        if file_search or path.name.lower() == "latest.log":
+            return (0, 0, name)
+        if archive := LOG_SESSION_ARCHIVE.fullmatch(path.name):
+            return (1, -int(archive[1].replace("-", "")), -stat.st_mtime_ns, name)
+        return (2, -stat.st_mtime_ns, name)
+
+    candidates.sort(key=order)
+    first = scan_resume(
+        directory,
+        (p for p, _ in candidates),
+        args,
+        allow_lines=not aggregate and not events,
     )
-    for path, stat in candidates:
+    expanded = 0
+    for path, stat in candidates[first:]:
         if cancelled():
             return
+        name = path.relative_to(directory).as_posix()
         if scan["scanned_files"] >= LOG_MAX_FILES:
-            scan.update(truncated_reason="scan_files", event_complete=True)
+            scan["truncated_reason"] = "scan_files"
             return
         scan["scanned_files"] += 1
-        dated = re.search(r"\d{4}-\d\d-\d\d", path.name)
-        date = dated.group() if dated else None
+        scan.update(current_file=name, safe_line=0, window=False)
+        resume = args.get("after_line", 0) if name == args.get("after_file") else 0
+        date_match = re.search(r"\d{4}-\d\d-\d\d", path.name)
+        date = date_match.group() if date_match else None
         active_time = None
         history = deque(maxlen=before)
-        remaining, emitted = 0, 0
+        remaining, emitted = 0, resume
         unknown_reported = False
-        number = 0
-        hidden = False
-        compressed = path.suffix == ".gz"
+        number = matches = 0
+        sensitive = args.get("exclude_sensitive", False)
+        compressed = path.suffix.lower() == ".gz"
         available = LOG_MAX_SCAN_BYTES - scan.get("source_bytes", 0)
-        window = not compressed and stat.st_size > available
+        window = (
+            not file_search
+            and not compressed
+            and not resume
+            and stat.st_size > available > 0
+        )
+        scan["window"] = window
         encoding = args.get("encoding", "utf-8")
+        hidden = False
+        decoded_limit = False
+        failed = False
+
+        def consume(part, first_chunk):
+            nonlocal expanded, decoded_limit
+            if number >= resume:
+                expanded += len(part.encode("utf-8"))
+                if expanded > LOG_MAX_SCAN_BYTES:
+                    decoded_limit = True
+                    raise _LogSourceLimit(
+                        first_chunk and LOG_HEADER.match(part) is not None
+                    )
+
         try:
             with shared_binary(path) as raw:
                 size = stat.st_size
                 if window:
-                    scan["truncated_reason"] = "tail_window"
+                    scan["tail_window"] = True
                     size, encoding = _log_window(
                         raw,
                         size,
@@ -679,92 +803,148 @@ def _log_rows(directory, args, cancelled, scan):
                         cancelled,
                         LOG_MAX_LINES - scan["scanned_lines"],
                     )
-                snapshot = io.BufferedReader(_LogSnapshot(raw, size, scan))
+                    yield (
+                        {"path": name, "reason": "tail_window"}
+                        if events
+                        else {"_window": True}
+                    )
+                # replay rebuilds line numbers, date and context before the new scan starts.
+                snapshot = _LogSnapshot(raw, size, None if resume else scan)
                 stream = io.TextIOWrapper(
-                    gzip.GzipFile(fileobj=snapshot) if compressed else snapshot,
+                    gzip.GzipFile(fileobj=io.BufferedReader(snapshot))
+                    if compressed
+                    else io.BufferedReader(snapshot),
                     encoding=encoding,
                 )
-                while True:
-                    if cancelled():
-                        return
-                    line = stream.readline(LOG_MAX_LINE_CHARS + 1)
-                    if not line:
+                while not cancelled():
+                    if number == resume:
+                        snapshot.scan = scan
+                    key_state = [hidden] if sensitive else None
+                    item = physical_line(
+                        stream,
+                        cancelled,
+                        FILE_SCAN_LINE_CHARS if file_search else LOG_MAX_LINE_CHARS,
+                        consume=consume,
+                        stop_at=FILE_SCAN_LINE_CHARS if file_search else None,
+                        key_state=key_state,
+                    )
+                    if item is None:
                         break
-                    if window and len(line) > LOG_MAX_LINE_CHARS:
-                        # A flood line must not hide later crash lines in the window.
-                        while line and not line.endswith("\n") and not cancelled():
-                            line = stream.readline(LOG_MAX_LINE_CHARS + 1)
-                        number += 1
+                    line, characters = item
+                    header = LOG_HEADER.match(line) if not file_search else None
+                    replay = number < resume
+                    if not replay and scan["scanned_lines"] >= LOG_MAX_LINES:
+                        scan.update(
+                            truncated_reason="scan_lines", event_complete=bool(header)
+                        )
+                        return
+                    number += 1
+                    if not replay:
                         scan["scanned_lines"] += 1
-                        scan["overlong_lines"] = scan.get("overlong_lines", 0) + 1
+                    if characters > (
+                        FILE_SCAN_LINE_CHARS if file_search else LOG_MAX_LINE_CHARS
+                    ):
+                        if sensitive:
+                            hidden = key_state[0]
+                        if file_search:
+                            yield {
+                                "path": name,
+                                "line": number,
+                                "error": "单行超过文件搜索上限（4 MiB 字符）",
+                            }
+                            failed = True
+                            break
+                        if not replay:
+                            scan["overlong_lines"] = scan.get("overlong_lines", 0) + 1
+                            if events:
+                                yield {
+                                    "path": name,
+                                    "line": number,
+                                    "reason": "line_size",
+                                    **({"starts_event": True} if header else {}),
+                                }
+                            scan["safe_line"] = number
                         active_time = None
                         history.clear()
                         remaining = 0
                         continue
-                    match = LOG_HEADER.match(line)
-                    scanned_bytes += len(line.encode("utf-8"))
-                    if (
-                        scan["scanned_lines"] >= LOG_MAX_LINES
-                        or not window
-                        and scanned_bytes > LOG_MAX_SCAN_BYTES
-                        or len(line) > LOG_MAX_LINE_CHARS
-                    ):
-                        scan.update(
-                            truncated_reason=(
-                                "scan_lines"
-                                if scan["scanned_lines"] >= LOG_MAX_LINES
-                                else "scan_bytes"
-                                if not window and scanned_bytes > LOG_MAX_SCAN_BYTES
-                                else "line_size"
-                            ),
-                            event_complete=number == 0 or bool(match),
+                    if sensitive:
+                        line, hidden = redact_private_key_line(
+                            plain_output(line), hidden
                         )
-                        return
-                    number += 1
-                    scan["scanned_lines"] += 1
-                    if args.get("exclude_sensitive"):
-                        line, hidden = redact_private_key_line(line, hidden)
-                    if match:
-                        line_date = match["iso"] or (
-                            f"{match['year']}-{int(match['month']):02d}-{match['day']}"
-                            if match["year"]
+                        if file_search:
+                            line = sanitize_ask_data(line)
+                    if header:
+                        line_date = header["iso"] or (
+                            f"{header['year']}-{int(header['month']):02d}-{header['day']}"
+                            if header["year"]
                             else date
                         )
                         active_time = None
                         if line_date:
                             try:
                                 active_time = dt.datetime.fromisoformat(
-                                    f"{line_date}T{match['time'].replace(',', '.')}"
+                                    f"{line_date}T{header['time'].replace(',', '.')}"
                                 )
                             except ValueError:
-                                # A malformed log header starts an event with unknown time.
-                                pass
+                                pass  # A malformed header has no reliable event time.
                     inside = (not start and not end) or (
                         active_time is not None
                         and (start is None or active_time >= start)
                         and (end is None or active_time <= end)
                     )
-                    matched = inside and bool(expression.search(line))
+                    hit = expression.search(line)
+                    matched = inside and hit is not None
+                    if aggregate:
+                        matches += int(matched)
+                        continue
                     if (
                         (start or end)
                         and active_time is None
                         and not unknown_reported
-                        and expression.search(line)
+                        and hit
+                        and not replay
                     ):
                         yield {
-                            "path": path.relative_to(directory).as_posix(),
+                            "path": name,
                             "time_unknown": True,
                             "message": "发现匹配文本，但日志日期未知，无法确定是否位于请求的时间范围",
                         }
                         unknown_reported = True
                     row = {
-                        "path": path.relative_to(directory).as_posix(),
+                        "path": name,
                         "line": number,
                         "time": active_time.isoformat() if active_time else None,
-                        "text": line.rstrip("\r\n"),
+                        "text": line,
                         "matched": matched,
                         **({"tail_window": True} if window else {}),
                     }
+                    if file_search:
+                        if matched and len(line) > 1000:
+                            spans = []
+                            for found in islice(expression.finditer(line), 3):
+                                left, right = (
+                                    max(0, found.start() - 120),
+                                    min(len(line), found.start() + 240),
+                                )
+                                if spans and spans[-1][1] >= left:
+                                    spans[-1] = (spans[-1][0], max(spans[-1][1], right))
+                                else:
+                                    spans.append((left, right))
+                            row.update(
+                                text=" … ".join(
+                                    line[left:right] for left, right in spans
+                                ),
+                                line_truncated=True,
+                                line_characters=len(line),
+                                match_offset=hit.start(),
+                            )
+                        elif not matched and len(line) > 500:
+                            row.update(
+                                text=line[:500],
+                                line_truncated=True,
+                                line_characters=len(line),
+                            )
                     if matched:
                         for previous in history:
                             if previous["line"] > emitted:
@@ -777,27 +957,40 @@ def _log_rows(directory, args, cancelled, scan):
                             emitted = number
                         remaining -= 1
                     history.append(row)
-            current = path.stat()
-            if (current.st_size, current.st_mtime_ns, current.st_ino) != (
-                stat.st_size,
-                stat.st_mtime_ns,
-                stat.st_ino,
-            ):
-                yield {
-                    "path": path.relative_to(directory).as_posix(),
-                    "source_changed": True,
-                    "message": "查询期间源日志发生追加或轮转，结果只代表本次读取",
-                }
-        except _LogSourceLimit:
-            scan.update(truncated_reason="source_bytes", event_complete=number == 0)
+                    if not replay:
+                        scan["safe_line"] = max(emitted, number - before)
+            if cancelled():
+                return
+            if not failed:
+                current = path.stat()
+                if (current.st_size, current.st_mtime_ns, current.st_ino) != (
+                    stat.st_size,
+                    stat.st_mtime_ns,
+                    stat.st_ino,
+                ):
+                    yield {
+                        "path": name,
+                        "source_changed": True,
+                        "message": "查询期间源文件发生追加或轮转，结果只代表本次读取",
+                    }
+        except _LogSourceLimit as exc:
+            scan.update(
+                truncated_reason="scan_bytes" if decoded_limit else "source_bytes",
+                event_complete=bool(exc.args and exc.args[0]),
+            )
             return
         except (OSError, UnicodeError, EOFError, zlib.error) as exc:
+            failed = True
+            yield {"path": name, "error": f"{type(exc).__name__}: {exc}"}
+        if aggregate and matches and not failed:
             yield {
-                "path": path.relative_to(directory).as_posix(),
-                "error": f"{type(exc).__name__}: {exc}",
+                "path": name,
+                **({"count": matches} if args["result"] == "count" else {}),
             }
-        if window:
-            return
+        if events:
+            yield {"_file_end": name, "failed": failed}
+        if not window:
+            scan["last_file"] = name
 
 
 def log_scan_summary(scan, scanned_events, unique_groups_total=0, omitted_groups=0):
@@ -806,6 +999,11 @@ def log_scan_summary(scan, scanned_events, unique_groups_total=0, omitted_groups
         "scanned_events": scanned_events,
         "unique_groups_total": unique_groups_total,
         "omitted_groups": omitted_groups,
+        **{
+            key: scan[key]
+            for key in ("overlong_lines", "next_after_file", "next_after_line")
+            if key in scan
+        },
         **(
             {
                 "partial": True,
@@ -868,24 +1066,24 @@ def _session_log_candidates(directory, args, start, end, cancelled):
 
 
 def _scan_session_log(
-    path, archive_date, modified, encoding, scan, cancelled, observe, transition
+    path, archive_date, modified, encoding, scan, cancelled, observe, transition, resume
 ):
     # Without a dated header, latest.log is anchored by its last day, not its first.
     date = archive_date
     day = 0
     first = previous = None
+    number = 0
     with (
         shared_binary(path) as raw,
         closing(
             gzip.GzipFile(fileobj=raw) if path.suffix.lower() == ".gz" else raw
         ) as binary,
-        io.TextIOWrapper(
-            io.BufferedReader(_SessionLogInput(binary, scan)), encoding=encoding
-        ) as stream,
         tempfile.SpooledTemporaryFile(
             max_size=512 * 1024, mode="w+t", encoding="ascii"
         ) as undated,
     ):
+        source = _SessionLogInput(binary, None if resume else scan)
+        stream = io.TextIOWrapper(io.BufferedReader(source), encoding=encoding)
 
         def flush(anchor):
             if first is not None:
@@ -900,28 +1098,32 @@ def _scan_session_log(
 
         while not cancelled():
             try:
-                line = stream.readline(LOG_MAX_LINE_CHARS + 1)
+                if number == resume:
+                    source.scan = scan
+                item = physical_line(stream, cancelled, LOG_MAX_LINE_CHARS)
             except _LogSourceLimit:
                 scan["truncated_reason"] = "scan_bytes"
                 return
-            if not line:
+            if item is None:
                 if date is None:
                     anchor = dt.datetime.combine(
                         modified - dt.timedelta(days=day), dt.time()
                     )
                     flush(anchor)
                 return
-            if (
-                scan["scanned_lines"] >= LOG_SESSION_MAX_LINES
-                or len(line) > LOG_MAX_LINE_CHARS
-            ):
-                scan["truncated_reason"] = (
-                    "scan_lines"
-                    if scan["scanned_lines"] >= LOG_SESSION_MAX_LINES
-                    else "line_size"
-                )
+            replay = number < resume
+            if not replay and scan["scanned_lines"] >= LOG_SESSION_MAX_LINES:
+                scan["truncated_reason"] = "scan_lines"
                 return
-            scan["scanned_lines"] += 1
+            number += 1
+            line, characters = item
+            if not replay:
+                scan["scanned_lines"] += 1
+                scan["file_line"] = number
+            if characters > LOG_MAX_LINE_CHARS:
+                if not replay:
+                    scan["overlong_lines"] = scan.get("overlong_lines", 0) + 1
+                continue
             dated_header = LOG_HEADER.match(line)
             header = dated_header or LOG_SESSION_PAPER.match(line)
             if not header:
@@ -959,8 +1161,11 @@ def _scan_session_log(
                     day += 1
                 else:
                     date += dt.timedelta(days=1)
-            first = seconds if first is None else first
+            if not replay and first is None:
+                first = seconds
             previous = seconds
+            if replay:
+                continue
             if date is not None:
                 timestamp = dt.datetime.combine(date, clock)
                 observe(timestamp)
@@ -1057,20 +1262,46 @@ def log_sessions(directory, args, cancelled):
         else:
             close(name, timestamp, "leave")
 
-    for modified, _, path, date in _session_log_candidates(
-        directory, args, start, end, cancelled
-    ):
+    candidates = _session_log_candidates(directory, args, start, end, cancelled)
+    first = scan_resume(
+        directory, (item[2] for item in candidates), args, allow_lines=True
+    )
+    last_file = None
+    for modified, _, path, date in candidates[first:]:
         if cancelled():
             return
         if scan["scanned_files"] >= LOG_SESSION_MAX_FILES:
             scan["truncated_reason"] = "scan_files"
+            if last_file:
+                scan["next_after_file"] = last_file
             break
         scan["scanned_files"] += 1
-        _scan_session_log(
-            path, date, modified, encoding, scan, cancelled, observe, transition
-        )
+        name = path.relative_to(directory).as_posix()
+        resume = args.get("after_line", 0) if name == args.get("after_file") else 0
+        if resume and date is None:
+            raise ValueError("无日期归档锚点的日志不支持 after_line")
+        scan["file_line"] = resume
+        try:
+            _scan_session_log(
+                path,
+                date,
+                modified,
+                encoding,
+                scan,
+                cancelled,
+                observe,
+                transition,
+                resume,
+            )
+        except (OSError, UnicodeError, EOFError, zlib.error) as exc:
+            yield {"path": name, "error": f"{type(exc).__name__}: {exc}"}
         if scan.get("truncated_reason"):
+            if date is not None and scan["file_line"] > resume:
+                scan.update(next_after_file=name, next_after_line=scan["file_line"])
+            elif scan["file_line"] == resume and last_file:
+                scan["next_after_file"] = last_file
             break
+        last_file = name
     if cancelled():
         return
     for name in online:
@@ -1091,8 +1322,12 @@ def log_sessions(directory, args, cancelled):
         "window_end": end.isoformat(),
         "coverage_start": max(start, earliest).isoformat() if covered else None,
         "coverage_end": min(end, latest).isoformat() if covered else None,
-        **{key: value for key, value in scan.items() if key != "bytes"},
-        "partial": "truncated_reason" in scan,
+        **{
+            key: value
+            for key, value in scan.items()
+            if key not in ("bytes", "file_line")
+        },
+        "partial": "truncated_reason" in scan or bool(scan.get("overlong_lines")),
         "server_stops": stops,
         "players_total": len(totals),
         "top": ranked[:top],
@@ -1110,22 +1345,77 @@ def log_sessions(directory, args, cancelled):
             if player is not None
             else {}
         ),
-        "note": "基于日志上下线与停服记录，时长含挂机；仅累计窗内完整配对的会话，未闭合不补算。覆盖起止仅表示可见日志范围，中间可能缺测。",
+        "note": "基于日志上下线与停服记录，时长含挂机；仅累计窗内完整配对的会话，未闭合不补算。覆盖起止仅表示可见日志范围，中间可能缺测。"
+        + (
+            "分页只统计本段内闭合的会话，不自动合并为整个时间窗的排行。"
+            if "after_file" in args or "truncated_reason" in scan
+            else ""
+        ),
     }
 
 
-def log_rows(directory, args, cancelled):
+def log_rows(directory, args, cancelled, *, file_search=False):
     scan = {"scanned_files": 0, "scanned_lines": 0}
+    aggregate = file_search and args.get("result", "lines") != "lines"
     size = 0
-    with closing(_log_rows(directory, args, cancelled, scan)) as rows:
+    delivered = {}
+    with closing(
+        _log_rows(directory, args, cancelled, scan, file_search=file_search)
+    ) as rows:
         for row in rows:
+            if "_window" in row:
+                continue
             size += json_size(row) + 2
             if size > LOG_RESULT_BYTES:
                 scan["truncated_reason"] = "result_bytes"
                 break
             yield row
-    if "truncated_reason" in scan:
-        yield log_scan_summary(scan, scan["scanned_lines"])
+            if not aggregate and "line" in row and "text" in row:
+                delivered[row["path"]] = row["line"]
+    if scan.get("tail_window") and scan.get("truncated_reason") in (None, "scan_files"):
+        scan["truncated_reason"] = "tail_window"
+    if scan.get("truncated_reason") or scan.get("overlong_lines"):
+        if scan.get("truncated_reason") not in (None, "tail_window"):
+            safe = max(
+                scan.get("safe_line", 0), delivered.get(scan.get("current_file"), 0)
+            )
+            if scan["truncated_reason"] == "result_bytes":
+                safe = delivered.get(scan.get("current_file"), 0)
+            if (
+                not aggregate
+                and not scan.get("window")
+                and scan["truncated_reason"] != "scan_files"
+                and safe
+                > (
+                    args.get("after_line", 0)
+                    if scan.get("current_file") == args.get("after_file")
+                    else 0
+                )
+            ):
+                scan.update(next_after_file=scan["current_file"], next_after_line=safe)
+            elif scan.get("last_file") and scan["last_file"] != args.get("after_file"):
+                scan["next_after_file"] = scan["last_file"]
+            elif (
+                args.get("after_line") is not None
+                and scan.get("last_file") == args["after_file"]
+                and (
+                    scan["truncated_reason"] == "scan_files"
+                    or scan.get("current_file") != args["after_file"]
+                )
+            ):
+                scan["next_after_file"] = scan["last_file"]
+        if "truncated_reason" not in scan:
+            scan["truncated_reason"] = "overlong_lines"
+        summary = log_scan_summary(scan, scan["scanned_lines"])
+        if file_search:
+            summary["note"] = "文件搜索达到扫描或结果上限，以上仅为已扫描部分。" + (
+                "可从返回的文件游标继续。"
+                if "next_after_file" in scan
+                else "当前文件未扫完，请缩小 --glob 范围。"
+            )
+        elif scan.get("tail_window") and scan["truncated_reason"] != "tail_window":
+            summary["note"] += "部分日志仅读取了尾部窗口。"
+        yield summary
 
 
 def log_groups(directory, args, cancelled, artifact):
@@ -1139,6 +1429,7 @@ def log_groups(directory, args, cancelled, artifact):
     scanned_events = event_bytes = 0
     artifact_bytes = json_size({"groups": [], "issues": []})
     omitted_new_group = False
+    discarded = False
 
     def normalize(match):
         if match["fixed"]:
@@ -1204,20 +1495,39 @@ def log_groups(directory, args, cancelled, artifact):
             {**args, "query": "", "regex": False, "before": 0, "after": 0},
             cancelled,
             scan,
+            events=True,
         )
     ) as source:
         for row in source:
+            if "_file_end" in row:
+                if not row["failed"] and not discarded and not finish():
+                    break
+                event, event_bytes, discarded = [], 0, False
+                continue
             if "text" not in row:
+                if row.get("reason") in ("line_size", "tail_window"):
+                    if (
+                        row.pop("starts_event", False)
+                        and not discarded
+                        and not finish()
+                    ):
+                        break
+                    event, event_bytes, discarded = [], 0, True
                 artifact_bytes += json_size(row) + 2
                 if artifact_bytes > LOG_RESULT_BYTES:
                     scan["truncated_reason"] = "artifact_bytes"
                     break
                 issues.append(row)
                 continue
+            header = bool(LOG_HEADER.match(row["text"]))
+            if discarded:
+                if not header:
+                    continue
+                discarded = False
             if event and (
                 row["path"] != event[-1]["path"]
                 or row["line"] != event[-1]["line"] + 1
-                or LOG_HEADER.match(row["text"])
+                or header
             ):
                 if not finish():
                     break
@@ -1225,14 +1535,51 @@ def log_groups(directory, args, cancelled, artifact):
             row["matched"] = bool(expression.search(row["text"]))
             event_bytes += json_size(row) + 2
             if event_bytes > LOG_MAX_EVENT_BYTES:
-                scan["truncated_reason"] = "event_size"
-                break
+                issue = {
+                    "path": row["path"],
+                    "line": event[0]["line"] if event else row["line"],
+                    "reason": "event_size",
+                }
+                artifact_bytes += json_size(issue) + 2
+                if artifact_bytes > LOG_RESULT_BYTES:
+                    scan["truncated_reason"] = "artifact_bytes"
+                    break
+                issues.append(issue)
+                event, event_bytes, discarded = [], 0, True
+                continue
             event.append(row)
         else:
             if not cancelled() and scan.get("event_complete", True):
                 finish()
     if cancelled():
         return
+    if scan.get("truncated_reason") == "scan_files" and scan.get(
+        "last_file"
+    ) != args.get("after_file"):
+        scan["next_after_file"] = scan["last_file"]
+    elif (
+        scan.get("truncated_reason") not in (None, "unique_groups", "artifact_bytes")
+        and (
+            not scan.get("current_file")
+            or not any(
+                group["path"] == scan["current_file"] for group in groups.values()
+            )
+        )
+        and scan.get("last_file")
+        and scan["last_file"] != args.get("after_file")
+    ):
+        scan["next_after_file"] = scan["last_file"]
+    elif scan.get("tail_window") and "truncated_reason" not in scan:
+        scan["truncated_reason"] = "tail_window"
+    if "truncated_reason" not in scan and (
+        scan.get("overlong_lines")
+        or any(issue.get("reason") == "event_size" for issue in issues)
+    ):
+        scan["truncated_reason"] = (
+            "event_size"
+            if any(issue.get("reason") == "event_size" for issue in issues)
+            else "overlong_lines"
+        )
     rows = list(groups.values())
     artifact.write_text(
         json.dumps({"groups": rows, "issues": issues}, ensure_ascii=False),

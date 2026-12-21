@@ -6,7 +6,12 @@ import re
 
 from jsonschema import validate
 
-from .tool_arguments import arguments_for
+from .tool_arguments import (
+    BACKGROUND_QUERY_TOOLS,
+    arguments_for,
+    model_continuations,
+    query_position,
+)
 from .tool_schemas import QUERY_TOOLS
 
 QUERY_COMMANDS = {
@@ -218,6 +223,26 @@ GUIDANCE = {
     "class-histogram可能暂停JVM；heap-dump可能停顿并占用数GB，须提供--admin-feedback-id；hprof-summary分析实例或任务范围内已有的.hprof或.hprof.gz。"
     "在线模式省略pid需唯一Java，采集绑定实例会话和进程创建时间。",
 }
+GUIDANCE["files"] = (
+    "read 的 --offset 从 0 起按字符计；正偏移只读一行。"
+    "search 可用上一页的 --after-file 和可选的 --after-line 续扫。"
+)
+GUIDANCE["logs"] += " 可用返回的 --after-file 续扫；仅可按行续扫时使用 --after-line。"
+GUIDANCE["jar"] = (
+    "read 长行用 --line-count 1 和 --offset 续读；search 与单类 symbols 用 --offset 续读命中。"
+)
+EXAMPLES["files"].append(
+    [
+        "files",
+        "read",
+        "--path",
+        "world/stats/player.json",
+        "--start-line",
+        "1",
+        "--offset",
+        "8000",
+    ]
+)
 GUIDANCE["nbt"] += (
     '\nselector格式：{"by":"uuid","uuid":"实际UUID"}；'
     '{"by":"position","x":1,"y":64,"z":1}；{"by":"slot","slot":0}；'
@@ -448,6 +473,15 @@ def parse_query(argv):
     if mode is not None:
         arguments["mode"] = mode.replace("-", "_")
     validate(arguments, QUERY_TOOLS[name][1])
+    if "after_line" in arguments and "after_file" not in arguments:
+        raise QueryError("--after-line 必须配合 --after-file")
+    if (
+        name in ("mc_files", "mc_jar")
+        and mode == "read"
+        and arguments.get("offset", 0)
+        and arguments.get("line_count", 1) != 1
+    ):
+        raise QueryError("--offset 大于 0 时 --line-count 必须为 1")
     if name == "mc_logs" and mode == "search":
         del arguments["mode"]
     return name, arguments
@@ -464,7 +498,7 @@ def query_argv(name, arguments):
     elif name == "mc_nbt":
         argv.append("read")
     for key, value in arguments.items():
-        if key == "mode":
+        if key in ("mode", "environment"):
             continue
         option = "--" + key.replace("_", "-")
         if isinstance(value, bool):
@@ -479,6 +513,25 @@ def query_argv(name, arguments):
                 ]
             )
     return argv
+
+
+def model_query_result(output, *, environment=None):
+    output = model_continuations(output)
+    call = output.get("next_call")
+    if call and call["name"] in QUERY_TOOLS:
+        arguments = call["arguments"]
+        call.update(
+            name="mc_query",
+            arguments={
+                "argv": query_argv(call["name"], arguments),
+                **(
+                    {"environment": "test"}
+                    if arguments.get("environment", environment) == "test"
+                    else {}
+                ),
+            },
+        )
+    return output
 
 
 def query_operation(name, arguments):
@@ -506,6 +559,10 @@ def query_operation(name, arguments):
         arguments["mode"] = mode
     if name == "mc_nbt" and arguments.get("mode") == "scan":
         action = "nbt_scan"
+    if arguments.get("offset") == 0 and query_position(
+        action, {**arguments, "offset": 1}
+    ):
+        del arguments["offset"]
     return action, arguments
 
 
@@ -513,6 +570,7 @@ LOG_SESSIONS_UPGRADE = (
     "B 端版本暂不支持 logs sessions 会话聚合，请先配套更新 B 主机程序。"
 )
 JAR_UPGRADE = "B 端版本暂不支持 jar 检视查询，请先配套更新 B 主机程序。"
+PAGINATION_UPGRADE = "B 端版本暂不支持该查询续页，请先配套更新 B 主机程序。"
 
 
 def log_sessions_unsupported(action, arguments, error):
@@ -535,12 +593,27 @@ def query_upgrade_message(action, arguments, error):
         return JAR_UPGRADE
     if log_sessions_unsupported(action, arguments, error):
         return LOG_SESSIONS_UPGRADE
+    if query_position(action, arguments) and re.search(
+        r"未知参数|不支持.*参数|additional properties|unexpected|unrecognized|unknown (?:argument|parameter)",
+        str(error),
+        re.I,
+    ):
+        return PAGINATION_UPGRADE
 
 
 def query_compat_result(action, arguments, result):
-    if result.get("status") == "failed" and (
-        message := query_upgrade_message(action, arguments, result.get("error"))
-    ):
+    message = None
+    if result.get("status") == "failed":
+        message = query_upgrade_message(action, arguments, result.get("error"))
+    elif position := query_position(action, arguments):
+        applied = (
+            result.get("applied_position", {})
+            if action in BACKGROUND_QUERY_TOOLS
+            else result
+        )
+        if any(applied.get(key) != value for key, value in position.items()):
+            message = PAGINATION_UPGRADE
+    if message:
         return {
             "error_code": "unsupported",
             "execution_state": "not_executed",

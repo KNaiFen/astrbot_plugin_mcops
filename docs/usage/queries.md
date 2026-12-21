@@ -61,13 +61,17 @@ NBT 的路径、选择器与相对路径配合示例：
 
 先查看 `children` 得到真实结构，再按 UUID、方块实体位置、Slot 或字段匹配选中对象。相对路径从所选对象内开始。SNBT 的值保留类型，例如 `1b`、`2L` 和带引号字符串；修改预览中的 `expected=null` 仅表示已核实新字段不存在。
 
-NBT 节点太大时，查询返回截断预览、字节数或其下界，以及可展开的子节点概览。沿原路径用 `children` 逐层查找，再按需读取具体字段；多条结果按返回的续页偏移继续。区域 NBT 的 `read` 可直接读取大 `.mcc` 的指定路径；方块查询读取方块所需的数据，单点查询可带回该坐标的方块实体。独立 NBT 文件原始内容或 gzip 解压后超过 64 MiB 时会报错。
+读取超长 NBT String 时，value 视图返回 text；使用 next_offset 作为下一次 --offset，按 Unicode 字符计。太大的 NBT 容器返回截断预览、字节数或其下界，以及可展开的子节点概览。沿原路径用 `children` 逐层查找，再按需读取具体字段；多条结果按返回的续页偏移继续。区域 NBT 的 `read` 可直接读取大 `.mcc` 的指定路径；方块查询读取方块所需的数据，单点查询可带回该坐标的方块实体。独立 NBT 文件原始内容或 gzip 解压后超过 64 MiB 时会报错。
 
 区域 NBT 的 `x/z` 使用全局区块坐标；单点方块读取的 `block-x/y/z` 使用全局方块坐标。存档查询反映已保存数据，活动现场通过 Probe 查询。
 
 日志默认按完整多行异常归组，返回次数、时间范围和首条原文。tick、耗时、UUID 和实体坐标等抖动不会单独开组，端口和普通错误码仍区分。时间仅从行首日志头解析；正文与续行继承本条事件时间，损坏的时间头标为时间未知。返回 `partial: true` 时，计数只覆盖已扫部分；缩小文件名或时间范围再查。查询和预览不会执行生产修复；实际修改继续提交方案，经审核和批准后执行。
 
-`logs search` 优先查 `latest.log`，再按修改时间从新到旧扫描。普通日志超过剩余额度时，优先查文件尾部，摘要标记 `truncated_reason: tail_window`，行号从该窗口起算。`files tail` 对超过 64 MiB 的文本也只查尾部，结果标记 `tail_window: true`，原始行号为 `null`；`files read` 仍要求文件不超过 64 MiB。
+`logs search` 优先查 `latest.log`，再查从新到旧的日期归档，最后查其他辅助日志。超长行或超大事件会单独报告，后续仍可扫描。普通日志超过剩余额度时优先查尾部；`files tail` 对超过 64 MiB 的文本也只查尾部，窗口长行没有原始行号，无法按行续读。
+
+`files read --path world/stats/player.json --start-line 1 --line-count 1` 定位长行；把 `next_offset` 用作下次的 `--offset`。正偏移只允许读取一行，省略 `--line-count` 时自动按一行处理。问答先对整行脱敏再计算偏移，超过脱敏上限不返回正文。`files search --result lines` 对长行给出匹配片段和 `match_offset`，可用路径、行号和附近偏移回读；`count` 或 `files` 则返回文件级结果。
+
+搜索触限时，按返回的 `next_after_file` 和可选的 `next_after_line` 分别传 `--after-file` 和 `--after-line`。日志事件和文件级结果不从文件中间续扫。没有可用游标时可缩小 `--glob`。任务中先沿 `next_call` 读完当前作业，再沿它发起下一页查询；旧 B 若提示续页不支持，请配套更新 B 主机程序。
 
 `logs sessions` 默认统计过去 72 小时的完整会话，`--hours` 可设 1–720，`--start-time` 优先于它，`--end-time` 默认当前时间。时间用 B 本地 ISO 格式，最长 30 天。`--player` 按精确游戏 ID 返回会话明细；`--top` 允许 1–100，默认 20。默认只读 `latest.log` 和按日期归档的普通或 gzip 日志，`--glob` 可收窄到 `logs/` 内，`--encoding` 默认 UTF-8。
 
@@ -76,7 +80,7 @@ NBT 节点太大时，查询返回截断预览、字节数或其下界，以及�
 {"argv":["logs","sessions","--start-time","2026-11-20T18:00:00","--end-time","2026-11-21T02:00:00","--player","Steve"]}
 ```
 
-统计以服务端上下线记录为准，含挂机；停服会结算当时已记录的在线会话。未配对或截断的会话不补算时长，`partial` 和 `truncated_reason` 表示扫描触及上限。日志缺失会缩小可核实的范围。询问历史在线**人数**分布时，`/aiask` 会优先使用本群或显式共享的监控趋势；缺测时间不计为零。`logs sessions` 提示 B 版本不支持时，请配套更新 B 主机程序。
+统计以服务端上下线记录为准，含挂机；停服会结算当时已记录的在线会话。续页沿用首次解析的起止时间，只统计本段内闭合的会话，各页不能直接合成整个时间窗的排行。未配对或截断的会话不补算时长，`partial` 和 `truncated_reason` 表示扫描触及上限。日志缺失会缩小可核实的范围。询问历史在线**人数**分布时，`/aiask` 会优先使用本群或显式共享的监控趋势；缺测时间不计为零。`logs sessions` 提示 B 版本不支持时，请配套更新 B 主机程序。
 
 `files tail` 可在一页容纳时仍按原顺序输出；需要多页时，首页直接包含文件最末尾，继续翻页查看更早的尾行（`tail_order: eof_first`）。每页内仍按原文件顺序阅读。
 
@@ -86,12 +90,14 @@ NBT 节点太大时，查询返回截断预览、字节数或其下界，以及�
 
 `jar` 只读当前实例目录内的 `.jar` 或 `.zip`。用 `--nested-jar` 指定归档中的嵌套 JAR 条目。普通群成员用 `/aiask` 时仅可列条目或看类声明，敏感路径与条目会被过滤，常量池字面值不会返回。
 
+A 工作区的 `jar_entries`、`jar_search`、`jar_diff`、`mapping_lookup` 均按 `next_call` 读取连续结果页。
+
 | 子命令 | 用法 |
 |---|---|
 | `list` | 列出名称、大小，`--glob` 匹配条目，`--offset` 从 0 开始，`--limit` 默认 100。按 `next_offset` 续读。 |
-| `read` | 用 `--entry` 读取 UTF-8 文本资源，`--start-line` 从 1 开始，`--line-count` 默认 200。按 `next_start_line` 续读。 |
-| `symbols` | 用 `--class-names` 传 1–10 个 Java 类名，返回类、父类、接口、字段、方法声明及有界常量池摘要。签名使用 JVM 描述符；需要完整反编译或补丁时用 A 的工作区。 |
-| `search` | 用 `--query` 搜类符号或文本，`--scope` 可选 `all`、`classes`、`resources`，默认 `all`；支持 `--regex`、`--case-sensitive`、`--glob` 和 `--include-nested`，`--limit` 默认 50。 |
+| `read` | 用 `--entry` 读取 UTF-8 文本资源，`--start-line` 从 1 开始，`--line-count` 默认 200。多行按 `next_start_line` 续读；长行用 `--line-count 1` 和 `next_offset` 按字符续读。 |
+| `symbols` | 用 `--class-names` 传 1–10 个 Java 类名，返回类、父类、接口、字段、方法声明及有界常量池摘要。单类可按 `next_offset` 继续，每页 `--limit` 为 1–200（默认 100）。签名使用 JVM 描述符；需要完整反编译或补丁时用 A 的工作区。 |
+| `search` | 用 `--query` 搜类符号或文本，`--scope` 可选 `all`、`classes`、`resources`，默认 `all`；支持 `--regex`、`--case-sensitive`、`--glob` 和 `--include-nested`，`--limit` 默认 50，按 `next_offset` 续读；`scan_truncated` 表示未扫完整个大型资源。 |
 
 ```json
 {"argv":["jar","list","--path","mods/example.jar","--glob","META-INF/*"]}

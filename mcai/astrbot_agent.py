@@ -101,8 +101,8 @@ from .playbooks import PLAYBOOKS
 from .query_cli import (
     QueryError,
     QueryHelp,
+    model_query_result,
     parse_query,
-    query_argv,
     query_compat_result,
     query_operation,
     query_upgrade_message,
@@ -117,16 +117,17 @@ from .review import (
     validate_test_console_commands,
 )
 from .tasks import WakeupTimeError, format_local_time
-from .tool_arguments import argument_error, arguments_for, model_continuations
+from .tool_arguments import argument_error, arguments_for
 from .tool_help import resolved_query, tool_help
 from .tool_results import (
     JOB_METADATA_NOTE,
     JOB_STATIC_FIELDS,
+    PAGE_CHAR_LIMIT,
     RESULT_CHAR_LIMIT,
     model_result,
     plain_output,
 )
-from .tool_schemas import QUERY_TOOLS, TOOLS
+from .tool_schemas import TOOLS
 from .tracing import traced_provider
 from .workspace_tools import JDK_TOOLS, jdk_executables
 
@@ -160,7 +161,6 @@ PROMPT = (
     + TASK_POLICY
 )
 
-PAGE_CHAR_LIMIT = 14_000
 PAGED_RESULTS = {
     "mc_artifact_find",
     "mc_artifact_read",
@@ -174,6 +174,13 @@ PAGED_RESULTS = {
     "mc_knowledge",
     "mc_operation_read",
     "mc_web",
+    "mc_files",
+    "mc_logs",
+    "mc_jar",
+    "mc_nbt",
+    "mc_region_nbt",
+    "mc_region_blocks",
+    "mc_incidents",
 }
 
 
@@ -967,7 +974,16 @@ class AstrBotAgent:
 
         def fits_result(content, name, mode, call_id):
             paged = name in PAGED_RESULTS or (
-                name == "mc_workspace" and mode in ("read", "jar_read")
+                name == "mc_workspace"
+                and mode
+                in (
+                    "read",
+                    "jar_read",
+                    "jar_entries",
+                    "jar_search",
+                    "jar_diff",
+                    "mapping_lookup",
+                )
             )
             return (
                 len(content) <= (PAGE_CHAR_LIMIT if paged else RESULT_CHAR_LIMIT)
@@ -1084,8 +1100,10 @@ class AstrBotAgent:
                     stopped=lambda: job["stop_requested"],
                 )
             except RemoteError as exc:
-                if message := query_upgrade_message(action, arguments, exc):
-                    raise RemoteError(message, operation=exc.operation) from exc
+                if query_upgrade_message(action, arguments, exc):
+                    return query_compat_result(
+                        action, arguments, {"status": "failed", "error": str(exc)}
+                    )
                 raise
             return query_compat_result(action, arguments, result)
 
@@ -2403,7 +2421,7 @@ class AstrBotAgent:
             if "model_result" not in record:
                 result_name, result_arguments = resolved_query(record)
                 poll = None
-                record["model_result"] = model_continuations(
+                record["model_result"] = model_query_result(
                     model_result(
                         result_name,
                         arguments_for(
@@ -2413,23 +2431,9 @@ class AstrBotAgent:
                         ),
                         record["result"],
                         record.get("operation"),
-                    )
+                    ),
+                    environment=record["arguments"].get("environment"),
                 )
-                next_call = record["model_result"].get("next_call")
-                if next_call and next_call["name"] in QUERY_TOOLS:
-                    next_call.update(
-                        name="mc_query",
-                        arguments={
-                            "argv": query_argv(
-                                next_call["name"], next_call["arguments"]
-                            ),
-                            **(
-                                {"environment": "test"}
-                                if record["arguments"].get("environment") == "test"
-                                else {}
-                            ),
-                        },
-                    )
                 record["model_result"]["evidence_id"] = record["id"]
                 if (
                     record["name"]

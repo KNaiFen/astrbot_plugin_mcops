@@ -221,11 +221,13 @@ class Workspace:
     def jar_entries(self, task_id, args, *, artifact_path=None):
         path = self.jar_path(task_id, args.get("path"), artifact_path)
         limit = jar_limit(args)
+        offset = args.get("offset", 0)
         preview = args.get("preview", False)
         preview_limit = args.get("preview_limit", 2000)
         if type(preview_limit) is not int or not 1 <= preview_limit <= 4000:
             raise ValueError("JAR 文本预览 preview_limit 必须为 1 至 4000 字符")
         entries, matches, budget = [], 0, 7000
+        page_full = False
         with open_jar(path, args.get("nested_jar")) as (jar, items):
             names = [item.filename for item in items if not item.is_dir()]
             signatures = [name for name in names if SIGNATURE.fullmatch(name)]
@@ -241,7 +243,6 @@ class Workspace:
                     if len(rows) < 50 and size <= metadata_budget:
                         rows.append(name)
                         metadata_budget -= size
-                        budget -= size
             for item in items:
                 name = item.filename
                 if (
@@ -252,7 +253,7 @@ class Workspace:
                 ):
                     continue
                 matches += 1
-                if len(entries) >= limit or len(name) > budget:
+                if matches <= offset or page_full:
                     continue
                 row = {"name": name, "bytes": item.file_size}
                 filename = name.rsplit("/", 1)[-1].lower()
@@ -272,17 +273,21 @@ class Workspace:
                         or len(source) < item.file_size,
                     )
                 size = len(json.dumps(row, ensure_ascii=False))
-                if size > budget and "text" in row:
+                if not entries and size > budget and "text" in row:
                     del row["text"]
                     row["text_truncated"] = True
                     size = len(json.dumps(row, ensure_ascii=False))
-                if size <= budget:
-                    budget -= size + 2
-                    entries.append(row)
+                if entries and (len(entries) >= limit or size + 2 > budget):
+                    page_full = True
+                    continue
+                budget -= size + 2
+                entries.append(row)
         return {
             "entries": entries,
             "matched": matches,
-            "truncated": len(entries) < matches,
+            "offset": offset,
+            "next_offset": offset + len(entries) if page_full else None,
+            "truncated": page_full,
             "signed": bool(signatures),
             "signature_entries": signature_entries,
             "nested_jars": nested_jars,
@@ -330,10 +335,12 @@ class Workspace:
         left = self.jar_path(task_id, args.get("left_path"), left_artifact_path)
         right = self.jar_path(task_id, args.get("right_path"), right_artifact_path)
         with ZipFile(left) as original, ZipFile(right) as updated:
-            return self._jar_diff(original, updated, jar_limit(args))
+            return self._jar_diff(
+                original, updated, jar_limit(args), args.get("offset", 0)
+            )
 
     @staticmethod
-    def _jar_diff(left, right, limit):
+    def _jar_diff(left, right, limit, offset=0):
         hashes = []
         for jar in (left, right):
             index = {}
@@ -349,6 +356,8 @@ class Workspace:
         changes = {"added": [], "removed": [], "changed": []}
         counts = dict.fromkeys((*changes, "unchanged"), 0)
         budget = 7000
+        index = added = 0
+        page_full = False
         for name in sorted(left_hashes.keys() | right_hashes.keys()):
             old, new = left_hashes.get(name), right_hashes.get(name)
             if old == new:
@@ -356,18 +365,24 @@ class Workspace:
                 continue
             group = "added" if old is None else "removed" if new is None else "changed"
             counts[group] += 1
+            index += 1
+            if index <= offset or page_full:
+                continue
             row = {"name": name, "left_sha256": old, "right_sha256": new}
             size = len(json.dumps(row, ensure_ascii=False)) + 2
-            if len(changes[group]) < limit and size <= budget:
-                changes[group].append(row)
-                budget -= size
+            if added and (added >= limit or size > budget):
+                page_full = True
+                continue
+            changes[group].append(row)
+            added += 1
+            budget -= size
         return {
             **changes,
             "unchanged": counts["unchanged"],
             "counts": counts,
-            "truncated": any(
-                len(rows) < counts[group] for group, rows in changes.items()
-            ),
+            "offset": offset,
+            "next_offset": offset + added if page_full else None,
+            "truncated": page_full,
         }
 
     @asynccontextmanager
@@ -515,6 +530,7 @@ class Workspace:
                 args.get("namespace", ""),
                 args.get("target_namespace", ""),
                 jar_limit(args, 30),
+                args.get("offset", 0),
             ],
             60,
         )

@@ -16,9 +16,13 @@ from .evidence import evidence_view, result_at
 from .paths import resolve_file
 from .plans import execution_configuration, execution_configuration_changed
 from .review import validate_diagnostic_script, verify_scripts
+from .tool_arguments import BACKGROUND_QUERY_TOOLS, QUERY_POSITIONS, query_position
+from .tool_results import PAGE_CHAR_LIMIT
 
 ACTIVE = {"pending", "running"}
 EXECUTE_FLUSH_INTERVAL = 0.25
+JOB_ITEMS_CHAR_LIMIT = 11_000
+JOB_ROW_CHAR_LIMIT = 10_000
 
 
 def kill_tree(parent):
@@ -111,14 +115,14 @@ class Jobs:
 
     def emit(self, key, row):
         encoded = json.dumps(row, ensure_ascii=False)
-        if len(encoded) > 12000:
+        if len(encoded) > JOB_ROW_CHAR_LIMIT:
             reference = uuid.uuid4().hex + ".json"
             (self.directory(key) / reference).write_text(encoded, encoding="utf-8")
             row = {
                 "reference": reference,
                 "characters": len(encoded),
                 "preview": encoded[:500],
-                "overview": evidence_view(row, 4500),
+                "overview": evidence_view(row, 3700),
                 "message": "原文已保存；先看overview，按result_path定向读取必要字段，避免全文分页。",
                 **(
                     {
@@ -154,21 +158,31 @@ class Jobs:
     def page(self, key, after=0, limit=100):
         job = self.get(key)
         items, size, cursor = [], 0, after
+        page = {
+            **job,
+            "items": items,
+            "next_cursor": after,
+            "cursor": after,
+            "complete": False,
+        }
+        budget = min(
+            JOB_ITEMS_CHAR_LIMIT,
+            PAGE_CHAR_LIMIT - len(json.dumps(page, ensure_ascii=False)) - 640,
+        )
         for item in self.store.events("job:" + key, after, min(max(limit, 1), 100)):
             encoded = json.dumps(item, ensure_ascii=False)
             if items and (
-                size + len(encoded) > 14000
+                size + len(encoded) + 2 > budget
                 or job.get("kind") == "files_query"
                 and item["body"].get("tail_order") == "eof_first"
             ):
                 break
             items.append(item)
-            size += len(encoded)
+            size += len(encoded) + 2
             cursor = item["seq"]
         more = bool(self.store.events("job:" + key, cursor, 1))
         return {
-            **job,
-            "items": items,
+            **page,
             "next_cursor": cursor if more or job["status"] in ACTIVE else None,
             "cursor": cursor,
             "complete": job["status"] not in ACTIVE and not more,
@@ -312,6 +326,15 @@ class Jobs:
                     "status": "pending",
                     "created": time.time(),
                     "progress": {},
+                    **(
+                        {"applied_position": position}
+                        if (
+                            position := query_position(
+                                operation["action"], operation.get("arguments", {})
+                            )
+                        )
+                        else {}
+                    ),
                 },
             )
             self.workers[key] = asyncio.create_task(self._run(key, run))
@@ -510,10 +533,10 @@ class Jobs:
                 raise TimeoutError(f"诊断脚本超过 {timeout} 秒，已结束进程树") from None
             raise
 
-    async def collect(self, key, rows):
+    async def collect(self, key, rows, *, action=None, arguments=None):
         iterator = iter(rows)
         count, errors = 0, 0
-        truncation = {}
+        truncation, continuation = {}, None
         while not self.stopped(key):
             batch = await asyncio.to_thread(lambda: list(islice(iterator, 100)))
             if not batch:
@@ -534,14 +557,75 @@ class Jobs:
                             "omitted_groups",
                             "matched_files",
                             "find_limit",
+                            "next_after_file",
+                            "next_after_line",
                             "note",
                         )
                         if field in row
+                    }
+                if action and (
+                    positions := {
+                        field: row[f"next_{field}"]
+                        for field in QUERY_POSITIONS
+                        if row.get(f"next_{field}") is not None
+                        and not (field == "offset" and arguments.get("mode") == "tail")
+                        and not (
+                            field == "offset"
+                            and arguments.get("mode") == "symbols"
+                            and row.get("class_name_for_next")
+                        )
+                        and not (
+                            field == "offset"
+                            and action == "files_query"
+                            and arguments.get(
+                                "line_count", 1 if arguments.get("offset") else 100
+                            )
+                            != 1
+                        )
+                    }
+                ):
+                    next_args = {
+                        field: value
+                        for field, value in arguments.items()
+                        if field
+                        not in {
+                            "expected_directory",
+                            "exclude_sensitive",
+                            "declarations_only",
+                            "production_instance",
+                            "environment",
+                        }
+                    }
+                    if "after_file" in positions:
+                        next_args.pop("after_line", None)
+                        if arguments.get("mode") == "sessions":
+                            next_args.pop("hours", None)
+                            next_args.update(
+                                start_time=row["window_start"],
+                                end_time=row["window_end"],
+                            )
+                    if "offset" in positions and arguments.get("mode") == "read":
+                        positions.pop("start_line", None)
+                        next_args["line_count"] = 1
+                    elif "start_line" in positions:
+                        next_args.pop("offset", None)
+                    continuation = {
+                        "name": BACKGROUND_QUERY_TOOLS[action],
+                        "arguments": {
+                            **next_args,
+                            **positions,
+                            **(
+                                {"environment": "test"}
+                                if arguments.get("environment") == "test"
+                                else {}
+                            ),
+                        },
                     }
             self.update(
                 key,
                 progress={"records": count},
                 summary={"errors": errors, "partial": bool(errors), **truncation},
+                **({"continuation": continuation} if continuation else {}),
             )
         if hasattr(iterator, "close"):
             iterator.close()

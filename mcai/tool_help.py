@@ -132,7 +132,8 @@ GUIDANCE = {
     "同一提案可继承启动游标。TCP只证明本机端口连接；file验证语法，text/NBT核对目标值。"
     '\n配置解析：mc_verify {"checks":[{"kind":"file","path":"config/settings.toml","format":"toml"}]}'
     '\n端口检查：mc_verify {"checks":[{"kind":"tcp","port":25565}]}',
-    "mc_query": "实例内 JAR 条目、文本资源与类签名优先用 jar；symbols 返回声明与 JVM 描述符，反编译源码或修改补丁用 mc_workspace。"
+    "mc_query": "后台先沿 next_call 读完当前作业，再继续原查询。files read 与 jar read 的长行使用单行 offset；files/logs 搜索使用返回的文件和行游标。长 NBT String 按 Unicode 字符续读。"
+    "实例内 JAR 条目、文本资源与类签名优先用 jar；symbols 返回声明与 JVM 描述符，反编译源码或修改补丁用 mc_workspace。"
     "内存趋势用diagnostics memory-trend，按next_call静默续读。堆转储先用process或jvm核对PID与诊断盘空间，"
     "取得明确同意后用heap-dump --admin-feedback-id，顶层evidence_ids引用已结算诊断结果供审核。"
     "查玩家在线时长用 logs sessions --hours 72 --top 20；加 --player 精确游戏ID查看明细。"

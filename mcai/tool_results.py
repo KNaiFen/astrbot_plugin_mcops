@@ -3,6 +3,7 @@
 import re
 
 RESULT_CHAR_LIMIT = 9_000
+PAGE_CHAR_LIMIT = 14_000
 
 _ESC = r"(?:\x1b|(?<!\\)\\u001[bB])"
 _ST = r"(?:\x1b\\|(?<!\\)\\u001[bB]\\\\|\x9c)"
@@ -37,6 +38,46 @@ def plain_output(value):
     if isinstance(value, dict):
         return {key: plain_output(item) for key, item in value.items()}
     return value
+
+
+def console_continuations(data, arguments, *, cursor=None):
+    if cursor is not None:
+        data.update(cursor=cursor, next_cursor=cursor)
+    pending = [
+        {
+            "name": "mc_console_line",
+            "arguments": {
+                "session_id": data["session_id"],
+                "seq": row["seq"],
+                "offset": row["next_offset"],
+                **(
+                    {"environment": "test"}
+                    if arguments.get("environment") == "test"
+                    else {}
+                ),
+            },
+        }
+        for row in data["items"]
+        if row.get("next_offset") is not None
+    ]
+    data["events_complete"] = data["next_cursor"] is None
+    if not data["events_complete"]:
+        pending.append(
+            {
+                "name": "mc_console_read",
+                "arguments": {
+                    **{
+                        key: value
+                        for key, value in arguments.items()
+                        if key not in ("after", "tail")
+                    },
+                    "cursor": data["cursor"],
+                    "session_id": data["session_id"],
+                },
+            }
+        )
+    data.update(pending_reads=pending, complete=not pending)
+    return pending
 
 
 def model_result(name, arguments, result, operation_id=None):
@@ -84,6 +125,8 @@ def model_result(name, arguments, result, operation_id=None):
         {"environment": "test"} if arguments.get("environment") == "test" else {}
     )
     if {"id", "status", "items"} <= data.keys():
+        continuation = data.pop("continuation", None)
+        data.pop("applied_position", None)
         if data["status"] == "failed":
             data["warning"] = (
                 "后台任务执行失败（status=failed），输出可能不完整。请先核实 error 与退出码，"
@@ -158,7 +201,15 @@ def model_result(name, arguments, result, operation_id=None):
             )
             next_args = {"job_id": data["job_id"], "after": data["cursor"]}
         else:
+            if continuation and data["status"] == "completed":
+                output["next_call"] = {
+                    "name": continuation["name"],
+                    "arguments": {**continuation["arguments"], **environment},
+                }
+                data["complete"] = False
+                return output
             if name == "mc_jar" and data["status"] == "completed" and data["items"]:
+                # Compatibility with the old B host's jar list/read pages.
                 body = data["items"][0]["body"]
                 for position in ("offset", "start_line"):
                     if (next_position := body.get(f"next_{position}")) is not None:
@@ -186,33 +237,7 @@ def model_result(name, arguments, result, operation_id=None):
             next_name = "mc_artifact_read"
             next_args = {"job_id": data["job_id"], "reference": artifact["reference"]}
     elif name == "mc_console_read":
-        pending = [
-            {
-                "name": "mc_console_line",
-                "arguments": {
-                    "session_id": data["session_id"],
-                    "seq": row["seq"],
-                    "offset": row["next_offset"],
-                    **environment,
-                },
-            }
-            for row in data["items"]
-            if row.get("next_offset") is not None
-        ]
-        data["events_complete"] = data["next_cursor"] is None
-        if data["next_cursor"] is not None:
-            pending.append(
-                {
-                    "name": "mc_console_read",
-                    "arguments": {
-                        **arguments,
-                        "after": data["cursor"],
-                        "session_id": data["session_id"],
-                    },
-                }
-            )
-        data["pending_reads"] = pending
-        data["complete"] = not pending
+        pending = console_continuations(data, arguments)
         if pending:
             output["next_call"] = pending[0]
         return output
